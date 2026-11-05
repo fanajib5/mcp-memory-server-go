@@ -18,8 +18,11 @@ import (
 func NewRouter(cfg *config.Config, mcpHandler http.Handler, oauth *OAuthService, ui *UI, sse *SSEHandler) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", authMiddleware(cfg, mcpHandler))
+	mux.Handle("POST /{$}", authMiddleware(cfg, mcpHandler))
 	mux.Handle("/events", authMiddleware(cfg, sse))
 	mux.HandleFunc("/.well-known/oauth-authorization-server", oauth.HandleMetadata)
+	mux.HandleFunc("/.well-known/openid-configuration", oauth.HandleMetadata)
+	mux.HandleFunc("/.well-known/openid-configuration/", oauth.HandleMetadata)
 	mux.HandleFunc("/.well-known/oauth-protected-resource", oauth.HandleProtectedResourceMetadata)
 	mux.HandleFunc("/.well-known/oauth-protected-resource/", oauth.HandleProtectedResourceMetadata)
 	// OAuth authorize is gated by the UI session: without a login cookie the

@@ -10,7 +10,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -37,15 +39,18 @@ type Claims struct {
 }
 
 type OAuthMetadata struct {
-	Issuer                        string   `json:"issuer"`
-	AuthorizationEndpoint         string   `json:"authorization_endpoint"`
-	TokenEndpoint                 string   `json:"token_endpoint"`
-	RegistrationEndpoint          string   `json:"registration_endpoint,omitempty"`
-	ScopesSupported               []string `json:"scopes_supported"`
-	ResponseTypesSupported        []string `json:"response_types_supported"`
-	GrantTypesSupported           []string `json:"grant_types_supported,omitempty"`
-	TokenEndpointAuthMethods      []string `json:"token_endpoint_auth_methods_supported,omitempty"`
-	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
+	Issuer                            string   `json:"issuer"`
+	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
+	TokenEndpoint                     string   `json:"token_endpoint"`
+	RegistrationEndpoint              string   `json:"registration_endpoint,omitempty"`
+	ScopesSupported                   []string `json:"scopes_supported"`
+	ResponseTypesSupported            []string `json:"response_types_supported"`
+	GrantTypesSupported               []string `json:"grant_types_supported,omitempty"`
+	TokenEndpointAuthMethods          []string `json:"token_endpoint_auth_methods_supported,omitempty"`
+	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
+	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported,omitempty"`
+	SubjectTypesSupported             []string `json:"subject_types_supported,omitempty"`
+	IDTokenSigningAlgValuesSupported  []string `json:"id_token_signing_alg_values_supported,omitempty"`
 }
 
 // ProtectedResourceMetadata is the RFC 9728 document describing this resource
@@ -111,15 +116,18 @@ func randomState(n int) string {
 func (s *OAuthService) HandleMetadata(w http.ResponseWriter, r *http.Request) {
 	baseURL := s.cfg.PublicURL
 	metadata := OAuthMetadata{
-		Issuer:                        baseURL,
-		AuthorizationEndpoint:         baseURL + "/oauth/authorize",
-		TokenEndpoint:                 baseURL + "/oauth/token",
-		RegistrationEndpoint:          baseURL + "/oauth/register",
-		ScopesSupported:               []string{"mcp"},
-		ResponseTypesSupported:        []string{"code"},
-		GrantTypesSupported:           []string{"authorization_code", "client_credentials", "refresh_token"},
-		TokenEndpointAuthMethods:      []string{"client_secret_basic", "client_secret_post", "none"},
-		CodeChallengeMethodsSupported: []string{"S256", "plain"},
+		Issuer:                            baseURL,
+		AuthorizationEndpoint:             baseURL + "/oauth/authorize",
+		TokenEndpoint:                     baseURL + "/oauth/token",
+		RegistrationEndpoint:              baseURL + "/oauth/register",
+		ScopesSupported:                   []string{"mcp"},
+		ResponseTypesSupported:            []string{"code"},
+		GrantTypesSupported:               []string{"authorization_code", "client_credentials", "refresh_token"},
+		TokenEndpointAuthMethods:          []string{"client_secret_basic", "client_secret_post", "none"},
+		CodeChallengeMethodsSupported:     []string{"S256", "plain"},
+		ClientIDMetadataDocumentSupported: true,
+		SubjectTypesSupported:             []string{"public"},
+		IDTokenSigningAlgValuesSupported:  []string{"HS256"},
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(metadata)
@@ -218,8 +226,66 @@ func parseBasicAuth(header string) (clientID, clientSecret string) {
 	return "", ""
 }
 
+func isClientURL(clientID string) bool {
+	return strings.HasPrefix(clientID, "https://") ||
+		strings.HasPrefix(clientID, "http://localhost") ||
+		strings.HasPrefix(clientID, "http://127.0.0.1")
+}
+
+func (s *OAuthService) resolveCIMDClient(clientID string) *RegisteredClient {
+	s.mu.Lock()
+	if c, ok := s.clients[clientID]; ok {
+		s.mu.Unlock()
+		return c
+	}
+	s.mu.Unlock()
+
+	parsed, err := url.Parse(clientID)
+	if err != nil || !parsed.IsAbs() {
+		return nil
+	}
+
+	client := &RegisteredClient{
+		ClientID:                clientID,
+		RedirectURIs:            []string{},
+		TokenEndpointAuthMethod: "none",
+	}
+
+	// Try fetching CIMD metadata document if it points to a hosted JSON file.
+	// Keep timeout short (2s) to avoid blocking authorization handshakes.
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, clientID, nil)
+	if err == nil {
+		req.Header.Set("Accept", "application/json")
+		if resp, err := httpClient.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var doc struct {
+					ClientID                string   `json:"client_id"`
+					RedirectURIs            []string `json:"redirect_uris"`
+					TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
+				}
+				if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&doc); err == nil {
+					if len(doc.RedirectURIs) > 0 {
+						client.RedirectURIs = doc.RedirectURIs
+					}
+					if doc.TokenEndpointAuthMethod != "" {
+						client.TokenEndpointAuthMethod = doc.TokenEndpointAuthMethod
+					}
+				}
+			}
+		}
+	}
+
+	s.mu.Lock()
+	s.clients[clientID] = client
+	s.mu.Unlock()
+	return client
+}
+
 // resolveClient looks up a dynamically registered client, falling back to the
-// built-in client from config (any redirect URI allowed for that one).
+// built-in client from config (any redirect URI allowed for that one),
+// or a CIMD (Client ID Metadata Document) URL client.
 func (s *OAuthService) resolveClient(clientID string) *RegisteredClient {
 	if clientID == "" {
 		return nil
@@ -236,6 +302,9 @@ func (s *OAuthService) resolveClient(clientID string) *RegisteredClient {
 			ClientSecret:            s.cfg.OAuthClientSecret,
 			TokenEndpointAuthMethod: "client_secret_post",
 		}
+	}
+	if isClientURL(clientID) {
+		return s.resolveCIMDClient(clientID)
 	}
 	return nil
 }

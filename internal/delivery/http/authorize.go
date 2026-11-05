@@ -8,9 +8,24 @@ package http
 import (
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 )
+
+func isValidRedirectURI(uri string) bool {
+	u, err := url.Parse(uri)
+	if err != nil || !u.IsAbs() {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1") {
+		return true
+	}
+	return false
+}
 
 func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	clientID := r.URL.Query().Get("client_id")
@@ -25,7 +40,7 @@ func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"unsupported_response_type"}`, http.StatusBadRequest)
 		return
 	}
-	if clientID == "" || redirectURI == "" {
+	if clientID == "" || redirectURI == "" || !isValidRedirectURI(redirectURI) {
 		http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
 		return
 	}
