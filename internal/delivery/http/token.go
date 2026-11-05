@@ -73,7 +73,7 @@ func (s *OAuthService) tokenFromAuthCode(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	client := s.resolveClient(clientID)
+	client := s.resolveClient(r.Context(), clientID)
 	if client == nil || !clientSecretMatches(client, clientSecret) || stored.ClientID != clientID {
 		http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
 		return

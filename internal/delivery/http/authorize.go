@@ -45,7 +45,7 @@ func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := s.resolveClient(clientID)
+	client := s.resolveClient(r.Context(), clientID)
 	if client == nil {
 		http.Error(w, `{"error":"invalid_client"}`, http.StatusBadRequest)
 		return
@@ -66,6 +66,18 @@ func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	code := base64.RawURLEncoding.EncodeToString([]byte(randomState(32)))
 	s.mu.Lock()
+	now := time.Now()
+	for k, c := range s.codes {
+		if c.ExpiresAt.Before(now) {
+			delete(s.codes, k)
+		}
+	}
+	if len(s.codes) >= 1000 {
+		for k := range s.codes {
+			delete(s.codes, k)
+			break
+		}
+	}
 	s.codes[code] = &AuthCode{
 		Code:                code,
 		ClientID:            clientID,

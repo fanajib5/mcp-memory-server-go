@@ -6,6 +6,7 @@
 package http
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -156,6 +157,20 @@ func (s *OAuthService) HandleProtectedResourceMetadata(w http.ResponseWriter, r 
 
 // HandleRegister implements RFC 7591 dynamic client registration: the client
 // posts metadata and the server generates the credentials.
+const maxRegisteredClients = 1000
+
+func (s *OAuthService) saveClient(client *RegisteredClient) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.clients) >= maxRegisteredClients {
+		for k := range s.clients {
+			delete(s.clients, k)
+			break
+		}
+	}
+	s.clients[client.ClientID] = client
+}
+
 func (s *OAuthService) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	var req registrationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -195,9 +210,7 @@ func (s *OAuthService) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		responseTypes = []string{"code"}
 	}
 
-	s.mu.Lock()
-	s.clients[client.ClientID] = client
-	s.mu.Unlock()
+	s.saveClient(client)
 
 	resp := registrationResponse{
 		ClientID:                client.ClientID,
@@ -232,7 +245,7 @@ func isClientURL(clientID string) bool {
 		strings.HasPrefix(clientID, "http://127.0.0.1")
 }
 
-func (s *OAuthService) resolveCIMDClient(clientID string) *RegisteredClient {
+func (s *OAuthService) resolveCIMDClient(ctx context.Context, clientID string) *RegisteredClient {
 	s.mu.Lock()
 	if c, ok := s.clients[clientID]; ok {
 		s.mu.Unlock()
@@ -252,11 +265,14 @@ func (s *OAuthService) resolveCIMDClient(clientID string) *RegisteredClient {
 	}
 
 	// Try fetching CIMD metadata document if it points to a hosted JSON file.
-	// Keep timeout short (2s) to avoid blocking authorization handshakes.
-	httpClient := &http.Client{Timeout: 2 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, clientID, nil)
+	// Bound outbound fetch with context and short timeout (2s) to avoid blocking.
+	fetchCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, clientID, nil)
 	if err == nil {
 		req.Header.Set("Accept", "application/json")
+		httpClient := &http.Client{}
 		if resp, err := httpClient.Do(req); err == nil {
 			defer resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -277,16 +293,14 @@ func (s *OAuthService) resolveCIMDClient(clientID string) *RegisteredClient {
 		}
 	}
 
-	s.mu.Lock()
-	s.clients[clientID] = client
-	s.mu.Unlock()
+	s.saveClient(client)
 	return client
 }
 
 // resolveClient looks up a dynamically registered client, falling back to the
 // built-in client from config (any redirect URI allowed for that one),
 // or a CIMD (Client ID Metadata Document) URL client.
-func (s *OAuthService) resolveClient(clientID string) *RegisteredClient {
+func (s *OAuthService) resolveClient(ctx context.Context, clientID string) *RegisteredClient {
 	if clientID == "" {
 		return nil
 	}
@@ -304,7 +318,7 @@ func (s *OAuthService) resolveClient(clientID string) *RegisteredClient {
 		}
 	}
 	if isClientURL(clientID) {
-		return s.resolveCIMDClient(clientID)
+		return s.resolveCIMDClient(ctx, clientID)
 	}
 	return nil
 }
