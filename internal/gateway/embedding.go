@@ -55,13 +55,15 @@ type OllamaClient struct {
 }
 
 // NewOllamaClient builds an embedder against baseURL (e.g. "http://ollama:11434")
-// using model (e.g. "bge-m3"). The HTTP client has a generous default
-// timeout; per-call deadlines should be set via the context.
+// using model (e.g. "bge-m3"). The HTTP client allows up to 5 minutes per
+// batch request: bulk backfill batches on CPU inference can legitimately take
+// over a minute, and a shorter timeout killed the whole run (log.Fatalf) on
+// one slow batch. Per-call deadlines should still be set via the context.
 func NewOllamaClient(baseURL, model string) *OllamaClient {
 	return &OllamaClient{
 		baseURL: baseURL,
 		model:   model,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  &http.Client{Timeout: 300 * time.Second},
 	}
 }
 
