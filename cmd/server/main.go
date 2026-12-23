@@ -46,7 +46,10 @@ func main() {
 	}
 
 	if *backfill {
-		runBackfill(ctx, cfg, pool)
+		if cfg.OllamaURL == "" {
+			log.Fatal("backfill requires OLLAMA_URL to be set")
+		}
+		runBackfill(ctx, pool, gateway.NewOllamaClient(cfg.OllamaURL, cfg.OllamaEmbedModel))
 		return
 	}
 
@@ -120,31 +123,40 @@ func main() {
 }
 
 // runBackfill iterates all observations with NULL embedding, embeds them in
-// batches, and UPDATEs the rows. Exits on completion. Requires OLLAMA_URL.
-func runBackfill(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) {
-	if cfg.OllamaURL == "" {
-		log.Fatal("backfill requires OLLAMA_URL to be set")
-	}
-	embedder := gateway.NewOllamaClient(cfg.OllamaURL, cfg.OllamaEmbedModel)
+// batches, and UPDATEs the rows. Exits on completion.
+//
+// Two invariants make this safe:
+//   - Each observation carries its owning entity's project_id, because
+//     UpdateObservation scopes every write by project_id; passing an empty
+//     project made every update fail with "observation not found in project".
+//   - The id cursor guarantees termination even if some updates fail: a failed
+//     row is left for the next run instead of being re-fetched forever by the
+//     embedding-IS-NULL filter.
+func runBackfill(ctx context.Context, pool *pgxpool.Pool, embedder gateway.Embedder) {
 	repo := repository.NewMemoryRepository(pool)
 
 	const batchSize = 50
 	total := 0
+	lastID := 0
 	for {
 		rows, err := pool.Query(ctx, `
-			SELECT id, content FROM memory_observations
-			WHERE embedding IS NULL ORDER BY id LIMIT $1`, batchSize)
+			SELECT o.id, o.content, e.project_id
+			FROM memory_observations o
+			JOIN memory_entities e ON e.id = o.entity_id
+			WHERE o.embedding IS NULL AND o.id > $2
+			ORDER BY o.id LIMIT $1`, batchSize, lastID)
 		if err != nil {
 			log.Fatalf("backfill query: %v", err)
 		}
 		type pending struct {
 			id      int
 			content string
+			project string
 		}
 		var batch []pending
 		for rows.Next() {
 			var p pending
-			if err := rows.Scan(&p.id, &p.content); err != nil {
+			if err := rows.Scan(&p.id, &p.content, &p.project); err != nil {
 				rows.Close()
 				log.Fatalf("backfill scan: %v", err)
 			}
@@ -154,6 +166,7 @@ func runBackfill(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) {
 		if len(batch) == 0 {
 			break
 		}
+		lastID = batch[len(batch)-1].id
 
 		texts := make([]string, len(batch))
 		for i, p := range batch {
@@ -165,7 +178,7 @@ func runBackfill(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool) {
 		}
 
 		for i, p := range batch {
-			if err := repo.UpdateObservation(ctx, "", p.id, p.content, nil, vecs[i]); err != nil {
+			if err := repo.UpdateObservation(ctx, p.project, p.id, p.content, nil, vecs[i]); err != nil {
 				log.Printf("backfill: skip obs %d: %v", p.id, err)
 			}
 		}
