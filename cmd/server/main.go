@@ -29,7 +29,7 @@ import (
 )
 
 func main() {
-	backfill := flag.Bool("backfill-embeddings", false, "embed all observations with NULL embedding, then exit")
+	backfill := flag.Bool("backfill-embeddings", false, "embed all active non-checkpoint observations with NULL or outdated embeddings, then exit")
 	flag.Parse()
 
 	ctx := context.Background()
@@ -65,13 +65,19 @@ func main() {
 
 	bus := event.NewBus()
 
-	memUC := usecase.NewMemoryUseCase(memRepo, embedder, bus)
+	memUC := usecase.NewMemoryUseCase(memRepo, embedder, bus).
+		WithEmbedTimeout(cfg.EmbedTimeout).
+		WithMinSimilarity(cfg.SemanticMinSimilarity)
 	statsUC := usecase.NewStatsUseCase(statsRepo)
+
+	// Graceful shutdown context shared by chat eviction, backup scheduler, and HTTP shutdown.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// LLM client: Kilo Gateway (or Ollama-compatible). Only wired if API key is set.
 	llmClient := gateway.NewKiloGatewayClient(cfg.KiloGatewayBaseURL, cfg.KiloGatewayAPIKey, cfg.KiloGatewayModel)
 
-	chatUC := usecase.NewChatUseCase(llmClient, memUC)
+	chatUC := usecase.NewChatUseCaseWithContext(ctx, llmClient, memUC)
 
 	handlers := mcpdelivery.NewHandlers(memUC)
 	server := mcpdelivery.BuildServer(handlers)
@@ -95,15 +101,17 @@ func main() {
 
 	router := httpdelivery.NewRouter(cfg, mcpHandler, oauth, ui, sse)
 
-	// Graceful shutdown context.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	// Auto-backup scheduler (no-op if BACKUP_CRON empty).
 	scheduler := backup.NewScheduler(memUC, cfg.BackupDir, cfg.BackupRetention, cfg.BackupCron)
 	go scheduler.Start(ctx, cfg.BackupOnStart)
 
-	httpServer := &http.Server{Addr: ":" + cfg.Port, Handler: router}
+	// Omit short WriteTimeout so long-lived SSE /events and streamable /mcp connections stay open.
+	httpServer := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	go func() {
 		log.Printf("mcp-memory-server listening on :%s (%s)", cfg.Port, cfg.Describe())
@@ -122,16 +130,13 @@ func main() {
 	log.Printf("stopped")
 }
 
-// runBackfill iterates all observations with NULL embedding, embeds them in
-// batches, and UPDATEs the rows. Exits on completion.
+// runBackfill iterates all active non-checkpoint observations with NULL or
+// outdated (< CurrentEmbeddingVersion) embeddings, embeds them in batches using
+// contextual "[entity_type] entity_name: content" formatting, and updates only
+// embedding/embedding_version without writing memory_history entries.
 //
-// Two invariants make this safe:
-//   - Each observation carries its owning entity's project_id, because
-//     UpdateObservation scopes every write by project_id; passing an empty
-//     project made every update fail with "observation not found in project".
-//   - The id cursor guarantees termination even if some updates fail: a failed
-//     row is left for the next run instead of being re-fetched forever by the
-//     embedding-IS-NULL filter.
+// The id cursor guarantees termination even if some updates fail: a failed row
+// is left for the next run instead of being re-fetched forever.
 func runBackfill(ctx context.Context, pool *pgxpool.Pool, embedder gateway.Embedder) {
 	repo := repository.NewMemoryRepository(pool)
 
@@ -140,27 +145,36 @@ func runBackfill(ctx context.Context, pool *pgxpool.Pool, embedder gateway.Embed
 	lastID := 0
 	for {
 		rows, err := pool.Query(ctx, `
-			SELECT o.id, o.content, e.project_id
+			SELECT o.id, o.content, e.entity_type, e.name
 			FROM memory_observations o
 			JOIN memory_entities e ON e.id = o.entity_id
-			WHERE o.embedding IS NULL AND o.id > $2
-			ORDER BY o.id LIMIT $1`, batchSize, lastID)
+			WHERE e.entity_type NOT IN ('checkpoint', 'checkpoint_trail')
+			  AND o.deleted_at IS NULL AND o.valid_until IS NULL
+			  AND (o.embedding IS NULL OR o.embedding_version < $1)
+			  AND o.id > $2
+			ORDER BY o.id LIMIT $3`,
+			gateway.CurrentEmbeddingVersion, lastID, batchSize)
 		if err != nil {
 			log.Fatalf("backfill query: %v", err)
 		}
 		type pending struct {
-			id      int
-			content string
-			project string
+			id         int
+			content    string
+			entityType string
+			entityName string
 		}
 		var batch []pending
 		for rows.Next() {
 			var p pending
-			if err := rows.Scan(&p.id, &p.content, &p.project); err != nil {
+			if err := rows.Scan(&p.id, &p.content, &p.entityType, &p.entityName); err != nil {
 				rows.Close()
 				log.Fatalf("backfill scan: %v", err)
 			}
 			batch = append(batch, p)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			log.Fatalf("backfill rows: %v", err)
 		}
 		rows.Close()
 		if len(batch) == 0 {
@@ -170,20 +184,30 @@ func runBackfill(ctx context.Context, pool *pgxpool.Pool, embedder gateway.Embed
 
 		texts := make([]string, len(batch))
 		for i, p := range batch {
-			texts[i] = p.content
+			texts[i] = gateway.FormatObservationForEmbedding(p.entityType, p.entityName, p.content)
 		}
 		vecs, err := embedder.Embed(ctx, texts)
 		if err != nil {
 			log.Fatalf("backfill embed: %v", err)
 		}
-
-		for i, p := range batch {
-			if err := repo.UpdateObservation(ctx, p.project, p.id, p.content, nil, vecs[i]); err != nil {
-				log.Printf("backfill: skip obs %d: %v", p.id, err)
-			}
+		if len(vecs) != len(batch) {
+			log.Fatalf("backfill embed: expected %d vectors, got %d", len(batch), len(vecs))
 		}
-		total += len(batch)
-		log.Printf("backfill: embedded %d observations (%d total)", len(batch), total)
+
+		updated := 0
+		for i, p := range batch {
+			if len(vecs[i]) == 0 {
+				log.Printf("backfill: skip obs %d: empty embedding returned", p.id)
+				continue
+			}
+			if err := repo.UpdateObservationEmbedding(ctx, p.id, vecs[i], gateway.CurrentEmbeddingVersion); err != nil {
+				log.Printf("backfill: skip obs %d: %v", p.id, err)
+				continue
+			}
+			updated++
+		}
+		total += updated
+		log.Printf("backfill: embedded %d observations (%d total)", updated, total)
 	}
 	log.Printf("backfill complete: %d observations embedded", total)
 }

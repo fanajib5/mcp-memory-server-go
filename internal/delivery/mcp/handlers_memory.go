@@ -7,6 +7,7 @@ package mcp
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	mcpgo "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -78,7 +79,15 @@ func (h *Handlers) handleDeleteEntities(ctx context.Context, req *mcpgo.CallTool
 }
 
 func (h *Handlers) handleSearch(ctx context.Context, req *mcpgo.CallToolRequest, in SearchInput) (*mcpgo.CallToolResult, any, error) {
-	results, err := h.uc.Search(ctx, in.Project, in.Query, in.Limit, in.EntityTypes, in.TagsAny)
+	results, err := h.uc.SearchWithOptions(ctx, entity.SearchOptions{
+		Project:           in.Project,
+		Query:             in.Query,
+		Limit:             in.Limit,
+		EntityTypes:       in.EntityTypes,
+		TagsAny:           in.TagsAny,
+		IncludeHistorical: in.IncludeHistorical,
+		ExpandHops:        in.ExpandHops,
+	})
 	if err != nil {
 		return textResult("error: " + err.Error()), nil, nil
 	}
@@ -122,6 +131,19 @@ func (h *Handlers) handleUpdateObservation(ctx context.Context, req *mcpgo.CallT
 		return textResult("error: " + err.Error()), nil, nil
 	}
 	return textResult("Updated observation on " + in.EntityName), nil, nil
+}
+
+func (h *Handlers) handleSupersedeObservation(ctx context.Context, req *mcpgo.CallToolRequest, in SupersedeObservationInput) (*mcpgo.CallToolResult, any, error) {
+	attr := entity.Attribution{
+		Source:     in.Source,
+		SessionID:  in.SessionID,
+		AgentLabel: in.AgentLabel,
+	}
+	oldID, newID, err := h.uc.SupersedeObservation(ctx, in.Project, in.EntityName, in.OldContent, in.NewContent, in.NewConfidence, attr)
+	if err != nil {
+		return textResult("error: " + err.Error()), nil, nil
+	}
+	return textResult(fmt.Sprintf("Superseded observation on %s: %d -> %d", in.EntityName, oldID, newID)), nil, nil
 }
 
 func (h *Handlers) handleDeleteObservation(ctx context.Context, req *mcpgo.CallToolRequest, in DeleteObservationInput) (*mcpgo.CallToolResult, any, error) {

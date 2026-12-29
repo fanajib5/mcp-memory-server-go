@@ -30,28 +30,43 @@ type ChatUseCase struct {
 }
 
 func NewChatUseCase(llm gateway.LLMClient, memUC *MemoryUseCase) *ChatUseCase {
+	return NewChatUseCaseWithContext(context.Background(), llm, memUC)
+}
+
+// NewChatUseCaseWithContext creates a ChatUseCase whose background session
+// eviction goroutine stops when ctx is cancelled.
+func NewChatUseCaseWithContext(ctx context.Context, llm gateway.LLMClient, memUC *MemoryUseCase) *ChatUseCase {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	uc := &ChatUseCase{
 		llm:   llm,
 		memUC: memUC,
 		convs: make(map[string]*Conversation),
 	}
-	go uc.evictStaleSessions()
+	go uc.evictStaleSessions(ctx)
 	return uc
 }
 
 const sessionTTL = 1 * time.Hour
 const cleanupInterval = 10 * time.Minute
 
-func (uc *ChatUseCase) evictStaleSessions() {
+func (uc *ChatUseCase) evictStaleSessions(ctx context.Context) {
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
 	for {
-		time.Sleep(cleanupInterval)
-		uc.mu.Lock()
-		for key, conv := range uc.convs {
-			if time.Since(conv.LastAccessed) > sessionTTL {
-				delete(uc.convs, key)
+		select {
+		case <-ticker.C:
+			uc.mu.Lock()
+			for key, conv := range uc.convs {
+				if time.Since(conv.LastAccessed) > sessionTTL {
+					delete(uc.convs, key)
+				}
 			}
+			uc.mu.Unlock()
+		case <-ctx.Done():
+			return
 		}
-		uc.mu.Unlock()
 	}
 }
 

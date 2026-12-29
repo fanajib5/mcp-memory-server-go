@@ -35,7 +35,7 @@ func BuildServer(h *Handlers) *mcpgo.Server {
 
 	mcpgo.AddTool(server, &mcpgo.Tool{
 		Name:        "memory_search",
-		Description: "Search a project's knowledge graph for entities matching a query (matches entity names and observation content). Omit project to search all namespaces; each result carries its project. Prefer this over memory_read_graph.",
+		Description: "Search a project's knowledge graph for entities matching a query (matches entity names and observation content). Omit project to search all namespaces; each result carries its project. Optional include_historical surfaces superseded facts in historicalObservations; optional expand_hops (0 or 1) adds 1-hop relatedEntities. Prefer this over memory_read_graph.",
 	}, h.handleSearch)
 
 	mcpgo.AddTool(server, &mcpgo.Tool{
@@ -62,6 +62,11 @@ func BuildServer(h *Handlers) *mcpgo.Server {
 		Name:        "memory_update_observation",
 		Description: "Edit an observation's text by matching its exact current content within an entity. Provide the verbatim old text (as returned by memory_search/read_graph) and the new text.",
 	}, h.handleUpdateObservation)
+
+	mcpgo.AddTool(server, &mcpgo.Tool{
+		Name:        "memory_supersede_observation",
+		Description: "Temporally supersede an active observation on an entity with a new fact while preserving audit history. Marks the old observation with valid_until/superseded_by and inserts the replacement as active.",
+	}, h.handleSupersedeObservation)
 
 	mcpgo.AddTool(server, &mcpgo.Tool{
 		Name:        "memory_delete_observation",

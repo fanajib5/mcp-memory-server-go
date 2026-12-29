@@ -39,11 +39,13 @@ type DeleteEntitiesInput struct {
 }
 
 type SearchInput struct {
-	Project     string   `json:"project,omitempty" jsonschema:"Optional project/namespace; blank = all namespaces (each result carries its project)"`
-	Query       string   `json:"query"`
-	Limit       int      `json:"limit,omitempty" jsonschema:"Max results, default 20, max 100"`
-	EntityTypes []string `json:"entity_types,omitempty" jsonschema:"Optional list of entity types to filter by (e.g. ['decision', 'task'])"`
-	TagsAny     []string `json:"tags_any,omitempty" jsonschema:"Optional list of tags; entity matches if it has ANY of these tags"`
+	Project           string   `json:"project,omitempty" jsonschema:"Optional project/namespace; blank = all namespaces (each result carries its project)"`
+	Query             string   `json:"query"`
+	Limit             int      `json:"limit,omitempty" jsonschema:"Max results, default 20, max 100"`
+	EntityTypes       []string `json:"entity_types,omitempty" jsonschema:"Optional list of entity types to filter by (e.g. ['decision', 'task'])"`
+	TagsAny           []string `json:"tags_any,omitempty" jsonschema:"Optional list of tags; entity matches if it has ANY of these tags"`
+	IncludeHistorical bool     `json:"include_historical,omitempty" jsonschema:"Include superseded observations in historicalObservations (deleted observations remain excluded)"`
+	ExpandHops        int      `json:"expand_hops,omitempty" jsonschema:"Optional 1-hop graph expansion: 0 (default) or 1 to include relatedEntities"`
 }
 
 type ReadGraphInput struct {
@@ -73,6 +75,17 @@ type UpdateObservationInput struct {
 	OldContent    string   `json:"oldContent" jsonschema:"Exact current observation text to match"`
 	NewContent    string   `json:"newContent" jsonschema:"Replacement text"`
 	NewConfidence *float64 `json:"newConfidence,omitempty" jsonschema:"Optional new confidence 0.0-1.0; omit to leave unchanged."`
+}
+
+type SupersedeObservationInput struct {
+	Project       string   `json:"project,omitempty" jsonschema:"Optional project/namespace; defaults to 'default'"`
+	EntityName    string   `json:"entityName" jsonschema:"Entity the observation belongs to"`
+	OldContent    string   `json:"oldContent" jsonschema:"Exact current active observation text to supersede"`
+	NewContent    string   `json:"newContent" jsonschema:"Replacement observation text"`
+	NewConfidence *float64 `json:"newConfidence,omitempty" jsonschema:"Optional new confidence 0.0-1.0; omit to inherit the old observation's confidence."`
+	Source        *string  `json:"source,omitempty" jsonschema:"Optional source identifier (e.g. 'claude-code', 'antigravity')"`
+	SessionID     *string  `json:"session_id,omitempty" jsonschema:"Optional session ID"`
+	AgentLabel    *string  `json:"agent_label,omitempty" jsonschema:"Optional human-readable agent label, e.g. 'Claude Code @ kantor'"`
 }
 
 type DeleteObservationInput struct {
