@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -68,6 +69,7 @@ type MemoryRepository interface {
 	CreateRelations(ctx context.Context, project string, relations []entity.RelationInput) ([]string, error)
 	DeleteEntities(ctx context.Context, project string, names []string) error
 	Search(ctx context.Context, project, query string, limit int, queryVec []float32, entityTypes []string, tagsAny []string) ([]entity.SearchResult, []int, error)
+	SearchWithOptions(ctx context.Context, opts entity.SearchOptions, queryVec []float32) ([]entity.SearchResult, []int, error)
 	ReadGraph(ctx context.Context, project string) (*entity.FullGraph, error)
 	Export(ctx context.Context, project string) (*entity.ExportPayload, error)
 	Import(ctx context.Context, project string, g *entity.ExportPayload) (*entity.ImportResult, error)
@@ -95,6 +97,9 @@ type MemoryRepository interface {
 // postgresMemory is the pgx-backed MemoryRepository.
 type postgresMemory struct {
 	pool *pgxpool.Pool
+
+	iterativeScanOnce sync.Once
+	iterativeScanOK   bool
 }
 
 // NewMemoryRepository builds a pgx-backed MemoryRepository.
