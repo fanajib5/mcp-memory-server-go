@@ -262,7 +262,7 @@ An entity enters the candidate pool if it matches any of:
 rrf_score =
     COALESCE(1.0 / (60.0 + l.lex_rank), 0.0) +
     COALESCE(1.0 / (60.0 + s.sem_rank), 0.0) +
-    CASE WHEN lower(e.name) = lower(btrim($query)) THEN 0.015 ELSE 0.0 END
+    CASE WHEN lower(e.name) = lower(btrim($query)) THEN 0.035 ELSE 0.0 END
 
 conf_factor    = COALESCE(avg(COALESCE(o.confidence, 1.0)), 1.0)  -- active obs (or included scope)
 recency_factor = 0.75 + 0.25 * exp(-extract(epoch FROM (now() - coalesce(e.last_accessed_at, e.created_at))) / (90 * 86400.0))
@@ -270,7 +270,7 @@ final_score    = rrf_score * conf_factor * recency_factor
 ```
 - Notice the scale properties:
   - Rank #1 in lexical-only gets `1/61 ≈ 0.0164`; rank #1 in semantic-only gets `0.0164`; rank #1 in **both** gets `0.0328`. Exact identifier hits can no longer be drowned out by weak semantic noise.
-  - Exact entity name match adds `0.015`, ensuring `"MIS-APAR"` always surfaces `MIS-APAR` at the top.
+  - Exact entity name match adds `0.035`, ensuring `"MIS-APAR"` always surfaces `MIS-APAR` at the top (even against a fresh dual-channel hit when the exact-named entity is lexical-only and at minimum `0.75` recency: `(1/61 + 0.035) * 0.75 = 0.03854 > 2/61 = 0.03279`).
   - `recency_factor` is bounded to `[0.75, 1.0]` with a 90-day time constant: a 1-year-old critical decision retains `≥ 0.75` of its relevance score instead of collapsing to `0.00001`.
   - `conf_factor` preserves `TestReRankByConfidence`: high-confidence (`1.0`) outranks low-confidence (`0.1`) for identical matches.
 

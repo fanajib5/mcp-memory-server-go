@@ -306,7 +306,7 @@ func buildSearchSQL(withSemantic bool) string {
 		           (
 		               COALESCE(1.0 / (60.0 + f.lex_rank), 0.0) +
 		               COALESCE(1.0 / (60.0 + f.sem_rank), 0.0) +
-		               CASE WHEN lower(e.name) = lower(btrim($2)) THEN 0.015 ELSE 0.0 END
+		               CASE WHEN lower(e.name) = lower(btrim($2)) THEN 0.035 ELSE 0.0 END
 		           )
 		           * COALESCE(avg(COALESCE(o.confidence, 1.0)), 1.0)
 		           * (0.75 + 0.25 * exp(-GREATEST(0.0, extract(epoch FROM (now() - coalesce(e.last_accessed_at, e.created_at)))) / (90 * 86400.0)))
