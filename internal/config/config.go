@@ -187,7 +187,7 @@ func parseSemanticMinSimilarity(raw string) float64 {
 		return defaultSemanticMinSimilarity
 	}
 	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || v <= 0 || v > 1 {
+	if err != nil || !(v > 0 && v <= 1) {
 		return defaultSemanticMinSimilarity
 	}
 	return v

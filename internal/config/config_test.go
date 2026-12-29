@@ -27,6 +27,10 @@ func TestConfigRetrievalDefaultsAndBounds(t *testing.T) {
 			{"-3", 0.42},
 			{"1.5", 0.42},
 			{"abc", 0.42},
+			{"NaN", 0.42},
+			{"nan", 0.42},
+			{"+Inf", 0.42},
+			{"-Inf", 0.42},
 		}
 		for _, tc := range cases {
 			if got := parseSemanticMinSimilarity(tc.raw); got != tc.want {
