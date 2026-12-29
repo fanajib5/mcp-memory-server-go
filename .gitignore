@@ -5,3 +5,6 @@
 
 # Serena (MCP) project data
 .serena/
+
+# Local git worktrees
+.worktrees/
