@@ -17,11 +17,11 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 	if err := r.pool.QueryRow(ctx, `
 		SELECT
 		  (SELECT COUNT(*) FROM memory_entities WHERE project_id = $1),
-		  (SELECT COUNT(*) FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id WHERE e.project_id = $1),
+		  (SELECT COUNT(*) FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id WHERE e.project_id = $1 AND o.deleted_at IS NULL AND o.valid_until IS NULL),
 		  (SELECT COUNT(*) FROM memory_relations r JOIN memory_entities e ON e.id = r.from_entity_id WHERE e.project_id = $1),
 		  (SELECT COUNT(DISTINCT r.relation_type) FROM memory_relations r JOIN memory_entities e ON e.id = r.from_entity_id WHERE e.project_id = $1),
 		  (SELECT COUNT(*) FROM memory_entities),
-		  (SELECT COUNT(*) FROM memory_observations)`, project,
+		  (SELECT COUNT(*) FROM memory_observations WHERE deleted_at IS NULL AND valid_until IS NULL)`, project,
 	).Scan(&m.Entities, &m.Observations, &m.Relations, &m.RelationTypes, &m.AllEntities, &m.AllObservations); err != nil {
 		return nil, err
 	}
@@ -42,6 +42,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 		}
 		m.ByType = append(m.ByType, tc)
 	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
+	}
 	r2.Close()
 
 	if err := r.pool.QueryRow(ctx, `
@@ -55,14 +59,14 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 	if err := r.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM memory_entities e
 		WHERE e.project_id = $1
-		  AND NOT EXISTS (SELECT 1 FROM memory_observations o WHERE o.entity_id = e.id)`, project,
+		  AND NOT EXISTS (SELECT 1 FROM memory_observations o WHERE o.entity_id = e.id AND o.deleted_at IS NULL AND o.valid_until IS NULL)`, project,
 	).Scan(&m.Sparse); err != nil {
 		return nil, err
 	}
 
 	r2, err = r.pool.Query(ctx, `
 		SELECT e.name, e.entity_type, COUNT(o.id) c FROM memory_entities e
-		LEFT JOIN memory_observations o ON o.entity_id = e.id
+		LEFT JOIN memory_observations o ON o.entity_id = e.id AND o.deleted_at IS NULL AND o.valid_until IS NULL
 		WHERE e.project_id = $1
 		GROUP BY e.id, e.name, e.entity_type
 		ORDER BY c DESC, e.name LIMIT 10`, project)
@@ -76,6 +80,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 			return nil, err
 		}
 		m.TopByObs = append(m.TopByObs, s)
+	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
 	}
 	r2.Close()
 
@@ -98,6 +106,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 		}
 		m.TopByRel = append(m.TopByRel, s)
 	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
+	}
 	r2.Close()
 
 	r2, err = r.pool.Query(ctx, `
@@ -115,6 +127,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 		}
 		m.RelationTypesX = append(m.RelationTypesX, tc)
 	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
+	}
 	r2.Close()
 
 	r2, err = r.pool.Query(ctx, `
@@ -130,6 +146,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 			return nil, err
 		}
 		m.RecentEntities = append(m.RecentEntities, s)
+	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
 	}
 	r2.Close()
 
@@ -150,11 +170,16 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 		}
 		entByDay[d] = c
 	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
+	}
 	r2.Close()
 	r2, err = r.pool.Query(ctx, `
 		SELECT to_char(date_trunc('day', o.created_at), 'YYYY-MM-DD') d, COUNT(*)
 		FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id
 		WHERE e.project_id = $1 AND o.created_at >= now() - interval '30 day'
+		  AND o.deleted_at IS NULL AND o.valid_until IS NULL
 		GROUP BY 1`, project)
 	if err != nil {
 		return nil, err
@@ -168,6 +193,10 @@ func (r *postgresStats) DashboardMetrics(ctx context.Context, project string) (*
 			return nil, err
 		}
 		obsByDay[d] = c
+	}
+	if err := r2.Err(); err != nil {
+		r2.Close()
+		return nil, err
 	}
 	r2.Close()
 	allDays := map[string]bool{}
@@ -199,6 +228,10 @@ func (r *postgresStats) GraphData(ctx context.Context, project string) (*entity.
 		}
 		g.Nodes = append(g.Nodes, n)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	rrows, err := r.pool.Query(ctx, `
@@ -215,6 +248,10 @@ func (r *postgresStats) GraphData(ctx context.Context, project string) (*entity.
 			return nil, err
 		}
 		g.Edges = append(g.Edges, e)
+	}
+	if err := rrows.Err(); err != nil {
+		rrows.Close()
+		return nil, err
 	}
 	rrows.Close()
 

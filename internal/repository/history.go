@@ -49,6 +49,9 @@ func (r *postgresMemory) GetHistory(ctx context.Context, project, entityName str
 		}
 		out = append(out, h)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -96,6 +99,9 @@ func (r *postgresMemory) GetTimeline(ctx context.Context, project string, since 
 			return nil, err
 		}
 		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

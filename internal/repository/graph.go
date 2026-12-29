@@ -25,7 +25,7 @@ func (r *postgresMemory) GetTopEntities(ctx context.Context, project string, lim
 		         COALESCE(avg(COALESCE(o.confidence, 1.0)), 1.0) AS avg_conf,
 		         exp(-extract(epoch FROM (now() - coalesce(e.last_accessed_at, e.created_at))) / (30 * 86400.0)) AS recency_factor
 		  FROM memory_entities e
-		  LEFT JOIN memory_observations o ON o.entity_id = e.id
+		  LEFT JOIN memory_observations o ON o.entity_id = e.id AND o.deleted_at IS NULL AND o.valid_until IS NULL
 		  WHERE e.project_id = $1
 		  GROUP BY e.id, e.name, e.entity_type, e.project_id, e.last_accessed_at, e.created_at
 		) agg
@@ -43,6 +43,9 @@ func (r *postgresMemory) GetTopEntities(ctx context.Context, project string, lim
 			return nil, err
 		}
 		found = append(found, rr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	results, _, err := r.fetchResults(ctx, found)
@@ -74,11 +77,16 @@ func (r *postgresMemory) GetRecentEntitiesByType(ctx context.Context, project, e
 		}
 		entities = append(entities, er)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	var out []entity.Entity
 	for _, e := range entities {
 		obsRows, err := r.pool.Query(ctx,
-			`SELECT content FROM memory_observations WHERE entity_id = $1 ORDER BY created_at`, e.id)
+			`SELECT content FROM memory_observations
+			 WHERE entity_id = $1 AND deleted_at IS NULL AND valid_until IS NULL
+			 ORDER BY created_at`, e.id)
 		if err != nil {
 			return nil, err
 		}
@@ -90,6 +98,10 @@ func (r *postgresMemory) GetRecentEntitiesByType(ctx context.Context, project, e
 				return nil, err
 			}
 			observations = append(observations, c)
+		}
+		if err := obsRows.Err(); err != nil {
+			obsRows.Close()
+			return nil, err
 		}
 		obsRows.Close()
 
@@ -130,11 +142,14 @@ func (r *postgresMemory) ReadGraph(ctx context.Context, project string) (*entity
 		}
 		entities = append(entities, e)
 	}
+	if err := entRows.Err(); err != nil {
+		return nil, err
+	}
 
-	obsQuery := `SELECT o.entity_id, o.content FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id`
+	obsQuery := `SELECT o.entity_id, o.content FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id WHERE o.deleted_at IS NULL AND o.valid_until IS NULL`
 	var obsArgs []any
 	if project != "" {
-		obsQuery += ` WHERE e.project_id = $1`
+		obsQuery += ` AND e.project_id = $1`
 		obsArgs = []any{project}
 	}
 	obsRows, err := r.pool.Query(ctx, obsQuery, obsArgs...)
@@ -150,6 +165,9 @@ func (r *postgresMemory) ReadGraph(ctx context.Context, project string) (*entity
 			return nil, err
 		}
 		obsByEntity[entityID] = append(obsByEntity[entityID], content)
+	}
+	if err := obsRows.Err(); err != nil {
+		return nil, err
 	}
 
 	relQuery := `SELECT fe.name, r.relation_type, te.name
@@ -173,6 +191,9 @@ func (r *postgresMemory) ReadGraph(ctx context.Context, project string) (*entity
 			return nil, err
 		}
 		relations = append(relations, fmt.Sprintf("%s --%s--> %s", from, relType, to))
+	}
+	if err := relRows.Err(); err != nil {
+		return nil, err
 	}
 
 	graph := &entity.FullGraph{Relations: relations}

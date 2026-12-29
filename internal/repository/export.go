@@ -7,7 +7,10 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 
 	"mcp-memory-server/internal/entity"
 )
@@ -40,11 +43,14 @@ func (r *postgresMemory) Export(ctx context.Context, project string) (*entity.Ex
 		}
 		entities = append(entities, e)
 	}
+	if err := entRows.Err(); err != nil {
+		return nil, err
+	}
 
-	obsQuery := `SELECT o.entity_id, o.content FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id`
+	obsQuery := `SELECT o.entity_id, o.content FROM memory_observations o JOIN memory_entities e ON e.id = o.entity_id WHERE o.deleted_at IS NULL AND o.valid_until IS NULL`
 	var obsArgs []any
 	if scope {
-		obsQuery += ` WHERE e.project_id = $1`
+		obsQuery += ` AND e.project_id = $1`
 		obsArgs = []any{project}
 	}
 	obsRows, err := r.pool.Query(ctx, obsQuery, obsArgs...)
@@ -60,6 +66,9 @@ func (r *postgresMemory) Export(ctx context.Context, project string) (*entity.Ex
 			return nil, err
 		}
 		obsByEntity[entityID] = append(obsByEntity[entityID], content)
+	}
+	if err := obsRows.Err(); err != nil {
+		return nil, err
 	}
 
 	relQuery := `SELECT fe.name, r.relation_type, te.name
@@ -84,6 +93,9 @@ func (r *postgresMemory) Export(ctx context.Context, project string) (*entity.Ex
 		}
 		relations = append(relations, entity.ExportRelation{From: from, RelationType: relType, To: to})
 	}
+	if err := relRows.Err(); err != nil {
+		return nil, err
+	}
 
 	payload := &entity.ExportPayload{Project: project, Relations: relations}
 	for _, e := range entities {
@@ -95,7 +107,7 @@ func (r *postgresMemory) Export(ctx context.Context, project string) (*entity.Ex
 }
 
 // Import loads a structured payload into a project. Idempotent: existing
-// entities are reused (observations appended), existing relations are skipped.
+// entities are reused (unique non-blank observations appended), existing relations are skipped.
 func (r *postgresMemory) Import(ctx context.Context, project string, g *entity.ExportPayload) (*entity.ImportResult, error) {
 	if g == nil {
 		return &entity.ImportResult{}, nil
@@ -112,6 +124,9 @@ func (r *postgresMemory) Import(ctx context.Context, project string, g *entity.E
 		if err == nil {
 			return id, nil
 		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return 0, err
+		}
 		err = tx.QueryRow(ctx,
 			`INSERT INTO memory_entities (project_id, name, entity_type) VALUES ($1, $2, 'concept') RETURNING id`,
 			project, name,
@@ -122,8 +137,9 @@ func (r *postgresMemory) Import(ctx context.Context, project string, g *entity.E
 	res := &entity.ImportResult{}
 	for _, e := range g.Entities {
 		var id int
+		seen := make(map[string]struct{})
 		err := tx.QueryRow(ctx, `SELECT id FROM memory_entities WHERE project_id = $1 AND name = $2`, project, e.Name).Scan(&id)
-		if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO memory_entities (project_id, name, entity_type) VALUES ($1, $2, $3) RETURNING id`,
 				project, e.Name, e.Type,
@@ -131,8 +147,23 @@ func (r *postgresMemory) Import(ctx context.Context, project string, g *entity.E
 				return nil, fmt.Errorf("import entity %q: %w", e.Name, err)
 			}
 			res.EntitiesCreated++
+		} else if err != nil {
+			return nil, fmt.Errorf("lookup entity %q: %w", e.Name, err)
+		} else {
+			seen, err = loadActiveObsSet(ctx, tx, id)
+			if err != nil {
+				return nil, fmt.Errorf("load active observations for %q: %w", e.Name, err)
+			}
 		}
 		for _, obs := range e.Observations {
+			norm := normalizeObsText(obs)
+			if norm == "" {
+				continue
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO memory_observations (entity_id, content) VALUES ($1, $2)`, id, obs,
 			); err != nil {

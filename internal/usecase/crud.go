@@ -8,18 +8,46 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"mcp-memory-server/internal/entity"
+	"mcp-memory-server/internal/gateway"
 )
+
+const maxSyncReembedObservations = 50
 
 func (u *MemoryUseCase) CreateEntities(ctx context.Context, project string, entities []entity.EntityInput) ([]string, error) {
 	project = defaultProject(project)
+	type embedSlot struct {
+		entityIdx int
+		obsIdx    int
+	}
+	var slots []embedSlot
+	var texts []string
 	for i := range entities {
 		entities[i].Type = normalizeEntityType(entities[i].Type)
 		entities[i].Confidences = clampConfidences(entities[i].Confidences)
-		if len(entities[i].Observations) > 0 {
-			entities[i].Embeddings = u.embedTexts(ctx, entities[i].Observations)
+		if u.embedder == nil || gateway.IsInternalCheckpointType(entities[i].Type) {
+			continue
+		}
+		for j, obs := range entities[i].Observations {
+			if NormalizeObservationContent(obs) == "" {
+				continue
+			}
+			slots = append(slots, embedSlot{entityIdx: i, obsIdx: j})
+			texts = append(texts, gateway.FormatObservationForEmbedding(entities[i].Type, entities[i].Name, obs))
+		}
+	}
+	if len(texts) > 0 {
+		vecs := u.embedTexts(ctx, texts)
+		if len(vecs) == len(slots) {
+			for k, slot := range slots {
+				if entities[slot.entityIdx].Embeddings == nil {
+					entities[slot.entityIdx].Embeddings = make([][]float32, len(entities[slot.entityIdx].Observations))
+				}
+				entities[slot.entityIdx].Embeddings[slot.obsIdx] = vecs[k]
+			}
 		}
 	}
 	created, err := u.repo.CreateEntities(ctx, project, entities)
@@ -34,7 +62,36 @@ func (u *MemoryUseCase) CreateEntities(ctx context.Context, project string, enti
 
 func (u *MemoryUseCase) AddObservations(ctx context.Context, project, entityName string, observations []string, confidences []float64, attr ...entity.Attribution) error {
 	project = defaultProject(project)
-	embeddings := u.embedTexts(ctx, observations)
+	var embeddings [][]float32
+	if u.embedder != nil && len(observations) > 0 {
+		entityType, err := u.repo.GetEntityType(ctx, project, entityName)
+		if err != nil {
+			return err
+		}
+		if entityType == "" {
+			entityType = "concept"
+		}
+		if !gateway.IsInternalCheckpointType(entityType) {
+			var idxs []int
+			var texts []string
+			for i, obs := range observations {
+				if NormalizeObservationContent(obs) == "" {
+					continue
+				}
+				idxs = append(idxs, i)
+				texts = append(texts, gateway.FormatObservationForEmbedding(entityType, entityName, obs))
+			}
+			if len(texts) > 0 {
+				vecs := u.embedTexts(ctx, texts)
+				if len(vecs) == len(idxs) {
+					embeddings = make([][]float32, len(observations))
+					for k, idx := range idxs {
+						embeddings[idx] = vecs[k]
+					}
+				}
+			}
+		}
+	}
 	if err := u.repo.AddObservations(ctx, project, entityName, observations, clampConfidences(confidences), embeddings, attr...); err != nil {
 		return err
 	}
@@ -78,8 +135,38 @@ func (u *MemoryUseCase) UpdateEntity(ctx context.Context, project, oldName, newN
 		return fmt.Errorf("entity name is required")
 	}
 	et := normalizeEntityType(entityType)
+	var oldType string
+	if u.embedder != nil {
+		var err error
+		oldType, err = u.repo.GetEntityType(ctx, project, oldName)
+		if err != nil {
+			return err
+		}
+	}
 	if err := u.repo.UpdateEntity(ctx, project, oldName, newName, et); err != nil {
 		return err
+	}
+	if u.embedder != nil && (newName != oldName || et != oldType) && !gateway.IsInternalCheckpointType(et) {
+		active, err := u.repo.ListActiveObservationsByEntity(ctx, project, newName)
+		if err != nil {
+			log.Printf("re-embed skipped for %q (list active observations failed): %v", newName, err)
+		} else if len(active) > 0 && len(active) <= maxSyncReembedObservations {
+			texts := make([]string, len(active))
+			for i, obs := range active {
+				texts[i] = gateway.FormatObservationForEmbedding(et, newName, obs.Content)
+			}
+			vecs := u.embedTexts(ctx, texts)
+			if len(vecs) == len(active) {
+				for i, obs := range active {
+					if len(vecs[i]) == 0 {
+						continue
+					}
+					if err := u.repo.UpdateObservationEmbedding(ctx, obs.ID, vecs[i], gateway.CurrentEmbeddingVersion); err != nil {
+						log.Printf("re-embed update failed for observation %d on %q: %v", obs.ID, newName, err)
+					}
+				}
+			}
+		}
 	}
 	if newName != oldName {
 		u.publish(project, newName, "entity_renamed")
@@ -108,10 +195,18 @@ func (u *MemoryUseCase) UpdateObservation(ctx context.Context, project string, i
 		c := clampConfidence(*newConfidence)
 		conf = &c
 	}
-	emb := u.embedTexts(ctx, []string{content})
 	var vec []float32
-	if len(emb) > 0 {
-		vec = emb[0]
+	if u.embedder != nil {
+		entityName, entityType, err := u.repo.GetObservationEntityMeta(ctx, project, id)
+		if err != nil {
+			return err
+		}
+		if !gateway.IsInternalCheckpointType(entityType) {
+			emb := u.embedTexts(ctx, []string{gateway.FormatObservationForEmbedding(entityType, entityName, content)})
+			if len(emb) > 0 {
+				vec = emb[0]
+			}
+		}
 	}
 	if err := u.repo.UpdateObservation(ctx, project, id, content, conf, vec); err != nil {
 		return err
@@ -148,16 +243,61 @@ func (u *MemoryUseCase) UpdateObservationByContent(ctx context.Context, project,
 		c := clampConfidence(*newConfidence)
 		conf = &c
 	}
-	emb := u.embedTexts(ctx, []string{newContent})
 	var vec []float32
-	if len(emb) > 0 {
-		vec = emb[0]
+	if u.embedder != nil {
+		entityType, err := u.repo.GetEntityType(ctx, project, entityName)
+		if err != nil {
+			return err
+		}
+		if entityType != "" && !gateway.IsInternalCheckpointType(entityType) {
+			emb := u.embedTexts(ctx, []string{gateway.FormatObservationForEmbedding(entityType, entityName, newContent)})
+			if len(emb) > 0 {
+				vec = emb[0]
+			}
+		}
 	}
 	if err := u.repo.UpdateObservationByContent(ctx, project, entityName, oldContent, newContent, conf, vec); err != nil {
 		return err
 	}
 	u.publish(project, entityName, "observation_updated")
 	return nil
+}
+
+func (u *MemoryUseCase) SupersedeObservation(ctx context.Context, project, entityName, oldContent, newContent string, newConfidence *float64, attr ...entity.Attribution) (oldID, newID int, err error) {
+	project = defaultProject(project)
+	if strings.TrimSpace(newContent) == "" {
+		return 0, 0, fmt.Errorf("new content is required")
+	}
+	var conf *float64
+	if newConfidence != nil {
+		c := clampConfidence(*newConfidence)
+		conf = &c
+	}
+	var a entity.Attribution
+	if len(attr) > 0 {
+		a = attr[0]
+	}
+	var vec []float32
+	embVersion := int16(1)
+	if u.embedder != nil {
+		entityType, err := u.repo.GetEntityType(ctx, project, entityName)
+		if err != nil {
+			return 0, 0, err
+		}
+		if entityType != "" && !gateway.IsInternalCheckpointType(entityType) {
+			emb := u.embedTexts(ctx, []string{gateway.FormatObservationForEmbedding(entityType, entityName, newContent)})
+			if len(emb) > 0 && len(emb[0]) > 0 {
+				vec = emb[0]
+				embVersion = gateway.CurrentEmbeddingVersion
+			}
+		}
+	}
+	oldID, newID, err = u.repo.SupersedeObservation(ctx, project, entityName, oldContent, newContent, conf, vec, embVersion, a)
+	if err != nil {
+		return 0, 0, err
+	}
+	u.publish(project, entityName, "observation_superseded")
+	return oldID, newID, nil
 }
 
 func (u *MemoryUseCase) DeleteRelationByTriple(ctx context.Context, project, from, to, relationType string) error {

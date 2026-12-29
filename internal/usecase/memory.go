@@ -15,10 +15,13 @@ import (
 	"mcp-memory-server/internal/repository"
 )
 
-// embedTimeout caps how long a single embed call may take. If the embedder is
-// slow or down, the usecase stores the observation without an embedding and
-// continues — semantic search is best-effort, not blocking.
-const embedTimeout = 5 * time.Second
+const (
+	// defaultEmbedTimeout caps how long a single embed call may take. If the
+	// embedder is slow or down, the usecase stores the observation without an
+	// embedding and continues — semantic search is best-effort, not blocking.
+	defaultEmbedTimeout  = 15 * time.Second
+	defaultMinSimilarity = 0.42
+)
 
 // clampConfidence forces a confidence value into [0.0, 1.0].
 func clampConfidence(c float64) float64 {
@@ -45,16 +48,40 @@ func clampConfidences(c []float64) []float64 {
 // where future cross-cutting memory features (decay scoring, confidence,
 // versioning) will hook in without touching SQL.
 type MemoryUseCase struct {
-	repo     repository.MemoryRepository
-	embedder gateway.Embedder // nil = semantic search off
-	bus      *event.Bus       // nil = events disabled
+	repo          repository.MemoryRepository
+	embedder      gateway.Embedder // nil = semantic search off
+	bus           *event.Bus       // nil = events disabled
+	embedTimeout  time.Duration
+	minSimilarity float64
 }
 
 // NewMemoryUseCase wires a usecase to its repository. Pass nil for embedder to
 // disable semantic features (lexical-only mode). Pass nil for bus to disable
 // SSE event publishing.
 func NewMemoryUseCase(repo repository.MemoryRepository, embedder gateway.Embedder, bus *event.Bus) *MemoryUseCase {
-	return &MemoryUseCase{repo: repo, embedder: embedder, bus: bus}
+	return &MemoryUseCase{
+		repo:          repo,
+		embedder:      embedder,
+		bus:           bus,
+		embedTimeout:  defaultEmbedTimeout,
+		minSimilarity: defaultMinSimilarity,
+	}
+}
+
+// WithEmbedTimeout overrides the per-call embedding timeout when d > 0.
+func (u *MemoryUseCase) WithEmbedTimeout(d time.Duration) *MemoryUseCase {
+	if d > 0 {
+		u.embedTimeout = d
+	}
+	return u
+}
+
+// WithMinSimilarity overrides the default semantic similarity floor when v is in (0, 1].
+func (u *MemoryUseCase) WithMinSimilarity(v float64) *MemoryUseCase {
+	if v > 0 && v <= 1 {
+		u.minSimilarity = v
+	}
+	return u
 }
 
 // publish emits an event to the bus if configured. No-op when bus is nil.
@@ -72,7 +99,11 @@ func (u *MemoryUseCase) embedTexts(ctx context.Context, texts []string) [][]floa
 	if u.embedder == nil || len(texts) == 0 {
 		return nil
 	}
-	embCtx, cancel := context.WithTimeout(ctx, embedTimeout)
+	timeout := u.embedTimeout
+	if timeout <= 0 {
+		timeout = defaultEmbedTimeout
+	}
+	embCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	vecs, err := u.embedder.Embed(embCtx, texts)
 	if err != nil {

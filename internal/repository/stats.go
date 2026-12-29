@@ -46,7 +46,9 @@ func (r *postgresStats) GetEntityDetail(ctx context.Context, project, name strin
 	oRows, err := r.pool.Query(ctx, `
 		SELECT o.id, o.content, o.confidence FROM memory_observations o
 		JOIN memory_entities e ON e.id = o.entity_id
-		WHERE e.project_id = $1 AND e.name = $2 ORDER BY o.created_at`, project, name)
+		WHERE e.project_id = $1 AND e.name = $2
+		  AND o.deleted_at IS NULL AND o.valid_until IS NULL
+		ORDER BY o.created_at, o.id`, project, name)
 	if err != nil {
 		return nil, err
 	}
@@ -57,6 +59,10 @@ func (r *postgresStats) GetEntityDetail(ctx context.Context, project, name strin
 			return nil, err
 		}
 		d.Observations = append(d.Observations, o)
+	}
+	if err := oRows.Err(); err != nil {
+		oRows.Close()
+		return nil, err
 	}
 	oRows.Close()
 
@@ -77,6 +83,10 @@ func (r *postgresStats) GetEntityDetail(ctx context.Context, project, name strin
 		rel.Direction = "out"
 		d.Relations = append(d.Relations, rel)
 	}
+	if err := outRows.Err(); err != nil {
+		outRows.Close()
+		return nil, err
+	}
 	outRows.Close()
 
 	inRows, err := r.pool.Query(ctx, `
@@ -96,6 +106,10 @@ func (r *postgresStats) GetEntityDetail(ctx context.Context, project, name strin
 		rel.Direction = "in"
 		d.Relations = append(d.Relations, rel)
 	}
+	if err := inRows.Err(); err != nil {
+		inRows.Close()
+		return nil, err
+	}
 	inRows.Close()
 
 	return d, nil
@@ -110,7 +124,7 @@ func (r *postgresStats) ListEntities(ctx context.Context, project, typeFilter, q
 		       COUNT(DISTINCT o.id) AS obs, COUNT(DISTINCT r.id) AS rel,
 		       to_char(coalesce(e.last_accessed_at, e.created_at), 'YYYY-MM-DD"T"HH24:MI:SS') AS accessed
 		FROM memory_entities e
-		LEFT JOIN memory_observations o ON o.entity_id = e.id
+		LEFT JOIN memory_observations o ON o.entity_id = e.id AND o.deleted_at IS NULL AND o.valid_until IS NULL
 		LEFT JOIN memory_relations r ON r.from_entity_id = e.id
 		WHERE e.project_id = $1
 		  AND ($2 = '' OR e.entity_type = $2)
@@ -132,6 +146,9 @@ func (r *postgresStats) ListEntities(ctx context.Context, project, typeFilter, q
 		s.LastAccessed = &accessed
 		out = append(out, s)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -139,7 +156,8 @@ func (r *postgresStats) ObservationByID(ctx context.Context, project string, id 
 	err = r.pool.QueryRow(ctx, `
 		SELECT o.content, e.name FROM memory_observations o
 		JOIN memory_entities e ON e.id = o.entity_id
-		WHERE e.project_id = $1 AND o.id = $2`, project, id,
+		WHERE e.project_id = $1 AND o.id = $2
+		  AND o.deleted_at IS NULL AND o.valid_until IS NULL`, project, id,
 	).Scan(&content, &entityName)
 	return
 }
