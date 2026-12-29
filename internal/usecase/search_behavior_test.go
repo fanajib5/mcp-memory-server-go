@@ -7,6 +7,7 @@ package usecase
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"mcp-memory-server/internal/entity"
@@ -256,11 +257,17 @@ func TestSearchWithOptionsHistoricalAndTouch(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := h.mem.CreateEntities(ctx, "histopt", []entity.EntityInput{
-		{Name: "PortConfig", Type: "concept", Observations: []string{"legacyport 5432", "deletedfact secret"}},
+		{
+			Name:         "PortConfig",
+			Type:         "concept",
+			Observations: []string{"legacyport 5432", "deletedfact secret"},
+			Confidences:  []float64{0.2, 0.9},
+		},
 	}); err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if _, _, err := h.mem.SupersedeObservation(ctx, "histopt", "PortConfig", "legacyport 5432", "currentport 5433", nil, entity.Attribution{}); err != nil {
+	activeConf := 0.8
+	if _, _, err := h.mem.SupersedeObservation(ctx, "histopt", "PortConfig", "legacyport 5432", "currentport 5433", &activeConf, entity.Attribution{}); err != nil {
 		t.Fatalf("supersede: %v", err)
 	}
 	if err := h.mem.DeleteObservationByContent(ctx, "histopt", "PortConfig", "deletedfact secret"); err != nil {
@@ -299,6 +306,37 @@ func TestSearchWithOptionsHistoricalAndTouch(t *testing.T) {
 	}
 	if la != nil {
 		t.Errorf("last_accessed_at = %q after IncludeHistorical search, want NULL", *la)
+	}
+
+	// Regression check: Confidence and Score must reflect active observations only
+	// even when IncludeHistorical is true and a superseded observation has different confidence.
+	histActiveHits, err := h.mem.SearchWithOptions(ctx, entity.SearchOptions{
+		Project:           "histopt",
+		Query:             "currentport",
+		IncludeHistorical: true,
+	})
+	if err != nil {
+		t.Fatalf("historical active search: %v", err)
+	}
+	defActiveHits, err := h.mem.SearchWithOptions(ctx, entity.SearchOptions{
+		Project:           "histopt",
+		Query:             "currentport",
+		IncludeHistorical: false,
+	})
+	if err != nil {
+		t.Fatalf("default active search: %v", err)
+	}
+	if len(histActiveHits) != 1 || len(defActiveHits) != 1 {
+		t.Fatalf("active search hits len = (%d, %d), want (1, 1)", len(histActiveHits), len(defActiveHits))
+	}
+	if histActiveHits[0].Confidence == nil || defActiveHits[0].Confidence == nil {
+		t.Fatalf("Confidence = (%v, %v), want non-nil 0.8", histActiveHits[0].Confidence, defActiveHits[0].Confidence)
+	}
+	if *histActiveHits[0].Confidence != *defActiveHits[0].Confidence || math.Abs(*histActiveHits[0].Confidence-activeConf) > 1e-6 {
+		t.Errorf("Confidence = (%.9f, %.9f), want both %.9f (active only)", *histActiveHits[0].Confidence, *defActiveHits[0].Confidence, activeConf)
+	}
+	if histActiveHits[0].Score == nil || defActiveHits[0].Score == nil || math.Abs(*histActiveHits[0].Score-*defActiveHits[0].Score) > 1e-6 {
+		t.Errorf("Score mismatch between IncludeHistorical true/false: %v vs %v", histActiveHits[0].Score, defActiveHits[0].Score)
 	}
 
 	delHits, err := h.mem.SearchWithOptions(ctx, entity.SearchOptions{

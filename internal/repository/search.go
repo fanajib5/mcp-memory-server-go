@@ -158,7 +158,12 @@ func buildSearchSQL(withSemantic bool) string {
 				          SELECT 1 FROM unnest($6::text[]) AS pat
 				          WHERE lower(e.name) LIKE pat ESCAPE '\'
 				      )
-				      OR similarity(lower(e.name), lower(btrim($2))) >= 0.35
+				      -- Pair pg_trgm '%' operator (GIN trigram index pushdown) with explicit similarity >= 0.35
+				      -- so idx_entities_name_trgm_ops can be used while keeping the floor explicit.
+				      OR (
+				          lower(e.name) % lower(btrim($2))
+				          AND similarity(lower(e.name), lower(btrim($2))) >= 0.35
+				      )
 				  )
 				UNION ALL
 				SELECT o.entity_id AS id,
@@ -311,7 +316,7 @@ func buildSearchSQL(withSemantic bool) string {
 		LEFT JOIN memory_observations o
 		    ON o.entity_id = e.id
 		   AND o.deleted_at IS NULL
-		   AND ($9::bool OR o.valid_until IS NULL)
+		   AND o.valid_until IS NULL
 		GROUP BY e.id, e.name, e.entity_type, e.project_id, e.last_accessed_at, e.created_at, f.lex_rank, f.sem_rank
 		ORDER BY final_score DESC, e.id DESC
 		LIMIT $11::int`)
@@ -371,12 +376,11 @@ func (r *postgresMemory) SearchWithOptions(ctx context.Context, opts entity.Sear
 		found []searchRow
 		err   error
 	)
-	if len(queryVec) > 0 {
+	withSemantic := len(queryVec) > 0
+	if withSemantic {
 		args = append(args, vecLiteral(queryVec), opts.MinSimilarity)
-		found, err = r.runHybridCandidates(ctx, args)
-	} else {
-		found, err = r.runLexicalCandidates(ctx, args)
 	}
+	found, err = r.runSearchCandidates(ctx, withSemantic, args)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -400,17 +404,12 @@ func scanSearchRows(rows pgx.Rows) ([]searchRow, error) {
 	return found, nil
 }
 
-func (r *postgresMemory) runLexicalCandidates(ctx context.Context, args []any) ([]searchRow, error) {
-	rows, err := r.pool.Query(ctx, buildSearchSQL(false), args...)
-	if err != nil {
-		return nil, err
+func (r *postgresMemory) runSearchCandidates(ctx context.Context, withSemantic bool, args []any) ([]searchRow, error) {
+	var useIterativeScan bool
+	if withSemantic {
+		// Probe before starting the search tx so we never hold two pool connections at once.
+		useIterativeScan = r.supportsIterativeScan(ctx)
 	}
-	return scanSearchRows(rows)
-}
-
-func (r *postgresMemory) runHybridCandidates(ctx context.Context, args []any) ([]searchRow, error) {
-	// Probe before starting the search tx so we never hold two pool connections at once.
-	useIterativeScan := r.supportsIterativeScan(ctx)
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -418,16 +417,23 @@ func (r *postgresMemory) runHybridCandidates(ctx context.Context, args []any) ([
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.ef_search = 100`); err != nil {
-		return nil, fmt.Errorf("set hnsw.ef_search: %w", err)
+	// Keep pg_trgm.similarity_threshold aligned with the explicit >= 0.35 check
+	// so the `%` operator can push down to idx_entities_name_trgm_ops.
+	if _, err := tx.Exec(ctx, `SET LOCAL pg_trgm.similarity_threshold = 0.35`); err != nil {
+		return nil, fmt.Errorf("set pg_trgm.similarity_threshold: %w", err)
 	}
-	if useIterativeScan {
-		if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`); err != nil {
-			return nil, fmt.Errorf("set hnsw.iterative_scan: %w", err)
+	if withSemantic {
+		if _, err := tx.Exec(ctx, `SET LOCAL hnsw.ef_search = 100`); err != nil {
+			return nil, fmt.Errorf("set hnsw.ef_search: %w", err)
+		}
+		if useIterativeScan {
+			if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`); err != nil {
+				return nil, fmt.Errorf("set hnsw.iterative_scan: %w", err)
+			}
 		}
 	}
 
-	rows, err := tx.Query(ctx, buildSearchSQL(true), args...)
+	rows, err := tx.Query(ctx, buildSearchSQL(withSemantic), args...)
 	if err != nil {
 		return nil, err
 	}
