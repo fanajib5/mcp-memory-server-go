@@ -1,7 +1,7 @@
 # Design: Memory Retrieval Quality, Temporal Graph, Performance, and Code Hygiene (Option B)
 
 Date: 2026-12-29
-Status: READY FOR REVIEW (Pending User Approval)
+Status: APPROVED
 Scope: `mcp-memory-server-go` (PostgreSQL 17 + pgvector + pg_trgm + Ollama `bge-m3`)
 
 ---
