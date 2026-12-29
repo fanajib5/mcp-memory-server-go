@@ -720,3 +720,59 @@ func TestUpdateObservationEmbeddingNoHistory(t *testing.T) {
 		t.Fatalf("expected only observation_created history entry, got %+v", hist)
 	}
 }
+
+func TestTemporalEditWithoutEmbeddingMarksStale(t *testing.T) {
+	spy := &spyEmbedder{}
+	h := newTestHarnessWithEmbedder(t, spy)
+	defer h.close()
+	ctx := context.Background()
+	const project = "staleeditproj"
+
+	if _, err := h.mem.CreateEntities(ctx, project, []entity.EntityInput{
+		{Name: "Item", Type: "concept", Observations: []string{"by id v1", "by content v1", "unchanged v1"}},
+	}); err != nil {
+		t.Fatalf("CreateEntities: %v", err)
+	}
+
+	detail, err := h.stats.GetEntityDetail(ctx, project, "Item")
+	if err != nil {
+		t.Fatalf("GetEntityDetail: %v", err)
+	}
+	idByID := detail.Observations[0].ID
+	idByContent := detail.Observations[1].ID
+	idUnchanged := detail.Observations[2].ID
+
+	// Disable embedder to simulate OLLAMA_URL unset or embed failure/timeout.
+	h.mem.embedder = nil
+
+	if err := h.mem.UpdateObservation(ctx, project, idByID, "by id v2", nil); err != nil {
+		t.Fatalf("UpdateObservation: %v", err)
+	}
+	if err := h.mem.UpdateObservationByContent(ctx, project, "Item", "by content v1", "by content v2", nil); err != nil {
+		t.Fatalf("UpdateObservationByContent: %v", err)
+	}
+	if err := h.mem.UpdateObservation(ctx, project, idUnchanged, "unchanged v1", nil); err != nil {
+		t.Fatalf("UpdateObservation unchanged: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		id      int
+		wantVer int16
+	}{
+		{"UpdateObservation changed", idByID, 1},
+		{"UpdateObservationByContent changed", idByContent, 1},
+		{"UpdateObservation unchanged", idUnchanged, gateway.CurrentEmbeddingVersion},
+	} {
+		var hasEmb bool
+		var ver int16
+		if err := h.pool.QueryRow(ctx,
+			`SELECT embedding IS NOT NULL, embedding_version FROM memory_observations WHERE id = $1`, tc.id,
+		).Scan(&hasEmb, &ver); err != nil {
+			t.Fatalf("%s query: %v", tc.name, err)
+		}
+		if !hasEmb || ver != tc.wantVer {
+			t.Fatalf("%s: got hasEmb=%v version=%d, want true/%d", tc.name, hasEmb, ver, tc.wantVer)
+		}
+	}
+}

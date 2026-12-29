@@ -85,6 +85,11 @@ func (r *postgresMemory) UpdateObservation(ctx context.Context, project string, 
 		verExpr := fmt.Sprintf("$%d", len(args)+1)
 		args = append(args, currentEmbeddingVersion)
 		setClauses += ", embedding = " + embExpr + ", embedding_version = " + verExpr
+	} else if oldContent != content {
+		// Keep existing vector for search continuity, but mark it stale for backfill.
+		verExpr := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, defaultEmbeddingVersion)
+		setClauses += ", embedding_version = " + verExpr
 	}
 
 	tag, err := tx.Exec(ctx, fmt.Sprintf(`
@@ -293,6 +298,11 @@ func (r *postgresMemory) UpdateObservationByContent(ctx context.Context, project
 		verExpr := fmt.Sprintf("$%d", len(args)+1)
 		args = append(args, currentEmbeddingVersion)
 		setClauses += ", embedding = " + embExpr + ", embedding_version = " + verExpr
+	} else if oldContent != newContent {
+		// Keep existing vector for search continuity, but mark it stale for backfill.
+		verExpr := fmt.Sprintf("$%d", len(args)+1)
+		args = append(args, defaultEmbeddingVersion)
+		setClauses += ", embedding_version = " + verExpr
 	}
 
 	tag, err := tx.Exec(ctx, fmt.Sprintf(`
