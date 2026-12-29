@@ -90,30 +90,51 @@ func shouldIncludeCheckpoints(opts entity.SearchOptions) bool {
 	return false
 }
 
+// hasNonZeroNorm reports whether v has a positive, finite Euclidean norm.
+// Zero, NaN, or Inf vectors are skipped on the semantic path because pgvector
+// cosine distance produces NaN for zero-norm vectors.
+func hasNonZeroNorm(v []float32) bool {
+	var sum float64
+	for _, x := range v {
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		sum += f * f
+	}
+	return sum > 0 && !math.IsInf(sum, 0)
+}
+
 // supportsIterativeScan probes pg_settings inside a throwaway transaction after
 // loading the vector extension library, because pgvector registers hnsw.* GUCs
 // lazily when the shared library loads on a session.
+// Errors (including canceled contexts) are not latched so later calls retry.
 func (r *postgresMemory) supportsIterativeScan(ctx context.Context) bool {
-	r.iterativeScanOnce.Do(func() {
-		tx, err := r.pool.Begin(ctx)
-		if err != nil {
-			log.Printf("search: probe hnsw.iterative_scan begin failed: %v", err)
-			return
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
+	r.iterativeScanMu.Lock()
+	defer r.iterativeScanMu.Unlock()
+	if r.iterativeScanProbed {
+		return r.iterativeScanOK
+	}
 
-		var dummy string
-		if err := tx.QueryRow(ctx, `SELECT '[0]'::vector::text`).Scan(&dummy); err != nil {
-			log.Printf("search: probe hnsw.iterative_scan vector load failed: %v", err)
-			return
-		}
-		var supported bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')`).Scan(&supported); err != nil {
-			log.Printf("search: probe hnsw.iterative_scan query failed: %v", err)
-			return
-		}
-		r.iterativeScanOK = supported
-	})
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		log.Printf("search: probe hnsw.iterative_scan begin failed: %v", err)
+		return false
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var dummy string
+	if err := tx.QueryRow(ctx, `SELECT '[0]'::vector::text`).Scan(&dummy); err != nil {
+		log.Printf("search: probe hnsw.iterative_scan vector load failed: %v", err)
+		return false
+	}
+	var supported bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_settings WHERE name = 'hnsw.iterative_scan')`).Scan(&supported); err != nil {
+		log.Printf("search: probe hnsw.iterative_scan query failed: %v", err)
+		return false
+	}
+	r.iterativeScanOK = supported
+	r.iterativeScanProbed = true
 	return r.iterativeScanOK
 }
 
@@ -129,7 +150,7 @@ func (r *postgresMemory) supportsIterativeScan(ctx context.Context) bool {
 func buildSearchSQL(withSemantic bool) string {
 	var b strings.Builder
 	b.WriteString(`
-		WITH q_forms AS (
+		WITH q_forms AS NOT MATERIALIZED (
 			SELECT websearch_to_tsquery('simple', $2) AS q_web,
 			       plainto_tsquery('simple', regexp_replace($2, '\W+', ' ', 'g')) AS q_norm,
 			       CASE WHEN $7 <> '' THEN to_tsquery('simple', $7) ELSE NULL::tsquery END AS q_or
@@ -137,6 +158,7 @@ func buildSearchSQL(withSemantic bool) string {
 		lex_entity_ids AS (
 			SELECT id
 			FROM (
+				-- Branch 1: indexable entity FTS + trigram match (kept free of unnest LIKE so GIN BitmapOr applies).
 				SELECT e.id,
 				       CASE
 				           WHEN lower(e.name) = lower(btrim($2))
@@ -154,10 +176,6 @@ func buildSearchSQL(withSemantic bool) string {
 				      e.search_tsv @@ qf.q_web
 				      OR e.search_tsv @@ qf.q_norm
 				      OR (qf.q_or IS NOT NULL AND e.search_tsv @@ qf.q_or)
-				      OR EXISTS (
-				          SELECT 1 FROM unnest($6::text[]) AS pat
-				          WHERE lower(e.name) LIKE pat ESCAPE '\'
-				      )
 				      -- Pair pg_trgm '%' operator (GIN trigram index pushdown) with explicit similarity >= 0.35
 				      -- so idx_entities_name_trgm_ops can be used while keeping the floor explicit.
 				      OR (
@@ -166,11 +184,28 @@ func buildSearchSQL(withSemantic bool) string {
 				      )
 				  )
 				UNION ALL
+				-- Branch 2: literal LIKE fallback on entity name (isolated so it does not disable BitmapOr above).
+				SELECT e.id,
+				       CASE
+				           WHEN lower(e.name) = lower(btrim($2)) THEN 0
+				           ELSE 2
+				       END AS prio
+				FROM memory_entities e
+				WHERE ($1 = '' OR e.project_id = $1)
+				  AND (COALESCE(array_length($3::text[], 1), 0) = 0 OR e.entity_type = ANY($3::text[]))
+				  AND (COALESCE(array_length($4::text[], 1), 0) = 0 OR e.tags && $4::text[])
+				  AND ($8::bool OR e.entity_type NOT IN ('checkpoint', 'checkpoint_trail'))
+				  AND EXISTS (
+				      SELECT 1 FROM unnest($6::text[]) AS pat
+				      WHERE lower(e.name) LIKE pat ESCAPE '\'
+				  )
+				UNION ALL
+				-- Branch 3: indexable observation FTS match (full AND = prio 1, partial OR = prio 3).
 				SELECT o.entity_id AS id,
 				       CASE
 				           WHEN o.content_tsv @@ qf.q_web
 				             OR o.content_tsv @@ qf.q_norm THEN 1
-				           ELSE 2
+				           ELSE 3
 				       END AS prio
 				FROM memory_observations o
 				JOIN memory_entities e ON e.id = o.entity_id
@@ -185,10 +220,22 @@ func buildSearchSQL(withSemantic bool) string {
 				      o.content_tsv @@ qf.q_web
 				      OR o.content_tsv @@ qf.q_norm
 				      OR (qf.q_or IS NOT NULL AND o.content_tsv @@ qf.q_or)
-				      OR EXISTS (
-				          SELECT 1 FROM unnest($6::text[]) AS pat
-				          WHERE lower(o.content) LIKE pat ESCAPE '\'
-				      )
+				  )
+				UNION ALL
+				-- Branch 4: literal LIKE fallback on observation content (prio 3, isolated from FTS GIN scan).
+				SELECT o.entity_id AS id,
+				       3 AS prio
+				FROM memory_observations o
+				JOIN memory_entities e ON e.id = o.entity_id
+				WHERE o.deleted_at IS NULL
+				  AND ($9::bool OR o.valid_until IS NULL)
+				  AND ($1 = '' OR e.project_id = $1)
+				  AND (COALESCE(array_length($3::text[], 1), 0) = 0 OR e.entity_type = ANY($3::text[]))
+				  AND (COALESCE(array_length($4::text[], 1), 0) = 0 OR e.tags && $4::text[])
+				  AND ($8::bool OR e.entity_type NOT IN ('checkpoint', 'checkpoint_trail'))
+				  AND EXISTS (
+				      SELECT 1 FROM unnest($6::text[]) AS pat
+				      WHERE lower(o.content) LIKE pat ESCAPE '\'
 				  )
 			) u
 			GROUP BY id
@@ -268,7 +315,8 @@ func buildSearchSQL(withSemantic bool) string {
 			SELECT entity_id AS id,
 			       MAX(sim) AS sem_score
 			FROM sem_raw
-			WHERE sim >= $13::float8
+			WHERE sim <> 'NaN'::float8
+			  AND sim >= $13::float8
 			GROUP BY entity_id
 		),
 		sem_candidates AS (
@@ -376,15 +424,17 @@ func (r *postgresMemory) SearchWithOptions(ctx context.Context, opts entity.Sear
 		found []searchRow
 		err   error
 	)
-	withSemantic := len(queryVec) > 0
+	withSemantic := len(queryVec) > 0 && hasNonZeroNorm(queryVec)
+	var semVec []float32
 	if withSemantic {
+		semVec = queryVec
 		args = append(args, vecLiteral(queryVec), opts.MinSimilarity)
 	}
 	found, err = r.runSearchCandidates(ctx, withSemantic, args)
 	if err != nil {
 		return nil, nil, err
 	}
-	return r.fetchResultsWithOptions(ctx, found, opts, queryVec)
+	return r.fetchResultsWithOptions(ctx, found, opts, semVec)
 }
 
 func scanSearchRows(rows pgx.Rows) ([]searchRow, error) {
@@ -522,12 +572,12 @@ func (r *postgresMemory) hydrateObservations(ctx context.Context, ids []int, idx
 		orTSQuery := buildOrTSQuery(query)
 		simOrder := ""
 		args := []any{ids, query, tokens, orTSQuery}
-		if len(queryVec) > 0 {
-			simOrder = `CASE WHEN o.embedding IS NOT NULL THEN 1 - (o.embedding <=> $5::vector) ELSE NULL END DESC NULLS LAST,`
+		if len(queryVec) > 0 && hasNonZeroNorm(queryVec) {
+			simOrder = `CASE WHEN o.embedding IS NOT NULL AND (o.embedding <=> $5::vector) <> 'NaN'::float8 THEN 1 - (o.embedding <=> $5::vector) ELSE NULL END DESC NULLS LAST,`
 			args = append(args, vecLiteral(queryVec))
 		}
 		obsSQL := `
-			WITH q_forms AS (
+			WITH q_forms AS NOT MATERIALIZED (
 				SELECT websearch_to_tsquery('simple', $2) AS q_web,
 				       plainto_tsquery('simple', regexp_replace($2, '\W+', ' ', 'g')) AS q_norm,
 				       CASE WHEN $4 <> '' THEN to_tsquery('simple', $4) ELSE NULL::tsquery END AS q_or

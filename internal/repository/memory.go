@@ -100,8 +100,9 @@ type MemoryRepository interface {
 type postgresMemory struct {
 	pool *pgxpool.Pool
 
-	iterativeScanOnce sync.Once
-	iterativeScanOK   bool
+	iterativeScanMu     sync.Mutex
+	iterativeScanProbed bool
+	iterativeScanOK     bool
 }
 
 // NewMemoryRepository builds a pgx-backed MemoryRepository.
