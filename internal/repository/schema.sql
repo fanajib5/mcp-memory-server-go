@@ -74,13 +74,6 @@ CREATE TABLE IF NOT EXISTS memory_relations (
     UNIQUE (from_entity_id, to_entity_id, relation_type)
 );
 
--- Full-text search across entity names + observation content
-CREATE INDEX IF NOT EXISTS idx_entities_name_trgm
-    ON memory_entities USING GIN (to_tsvector('simple', name));
-
-CREATE INDEX IF NOT EXISTS idx_observations_content_fts
-    ON memory_observations USING GIN (to_tsvector('simple', content));
-
 CREATE INDEX IF NOT EXISTS idx_relations_from ON memory_relations (from_entity_id);
 CREATE INDEX IF NOT EXISTS idx_relations_to ON memory_relations (to_entity_id);
 
@@ -111,8 +104,9 @@ ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE memory_entities ADD COLUMN IF NOT EXISTS last_accessed_at TIMESTAMPTZ;
 
 -- ---- AI Memory Quality (Phase 2: pgvector semantic search) ----
--- Requires the pgvector extension (image: pgvector/pgvector:pg17).
+-- Requires pgvector (image: pgvector/pgvector:pg17) and pg_trgm for fuzzy search.
 CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 -- embedding: per-observation semantic vector (nullable NULL=belum di-embed/backfill).
 --   Semantic path ignores NULL rows; lexical path unaffected.
@@ -133,16 +127,81 @@ BEGIN
       AND a.attname = 'embedding';
     IF cur_type IS NOT NULL AND cur_type <> 'vector(1024)' THEN
         DROP INDEX IF EXISTS idx_observations_embedding;
+        DROP INDEX IF EXISTS idx_observations_embedding_hnsw;
         UPDATE memory_observations SET embedding = NULL;
         ALTER TABLE memory_observations ALTER COLUMN embedding TYPE vector(1024);
     END IF;
 END $$;
 
--- ivfflat approximate nearest-neighbor index for fast cosine search.
--- lists=100 suits small-to-medium datasets; re-build if rows > 100k.
-CREATE INDEX IF NOT EXISTS idx_observations_embedding
-    ON memory_observations USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 100);
+-- Replace legacy ivfflat index with HNSW while preserving existing embeddings.
+DROP INDEX IF EXISTS idx_observations_embedding;
+CREATE INDEX IF NOT EXISTS idx_observations_embedding_hnsw
+    ON memory_observations USING hnsw (embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+-- ---- Retrieval Quality & Temporal Graph ----
+-- Bi-temporal validity, embedding versioning, and generated FTS vector on observations.
+ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS valid_from TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS valid_until TIMESTAMPTZ;
+ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS superseded_by INTEGER REFERENCES memory_observations(id) ON DELETE SET NULL;
+ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS embedding_version SMALLINT NOT NULL DEFAULT 1;
+ALTER TABLE memory_observations ADD COLUMN IF NOT EXISTS content_tsv tsvector
+    GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED;
+
+-- Maintained via trigger instead of GENERATED ALWAYS AS because array_to_string
+-- is marked STABLE rather than IMMUTABLE in PostgreSQL.
+ALTER TABLE memory_entities ADD COLUMN IF NOT EXISTS search_tsv tsvector;
+
+CREATE OR REPLACE FUNCTION update_entity_search_tsv() RETURNS TRIGGER AS $$
+BEGIN
+    NEW.search_tsv :=
+        setweight(to_tsvector('simple', coalesce(NEW.name, '')), 'A') ||
+        setweight(to_tsvector('simple', coalesce(array_to_string(NEW.tags, ' '), '')), 'A');
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_entities_search_tsv ON memory_entities;
+CREATE TRIGGER trg_entities_search_tsv
+    BEFORE INSERT OR UPDATE OF name, tags ON memory_entities
+    FOR EACH ROW EXECUTE FUNCTION update_entity_search_tsv();
+
+-- One-time idempotent backfill for existing rows without bumping updated_at.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM memory_entities WHERE search_tsv IS NULL) THEN
+        ALTER TABLE memory_entities DISABLE TRIGGER trg_touch_entities;
+        UPDATE memory_entities
+        SET search_tsv =
+            setweight(to_tsvector('simple', coalesce(name, '')), 'A') ||
+            setweight(to_tsvector('simple', coalesce(array_to_string(tags, ' '), '')), 'A')
+        WHERE search_tsv IS NULL;
+        ALTER TABLE memory_entities ENABLE TRIGGER trg_touch_entities;
+    END IF;
+END $$;
+
+-- Drop obsolete indexes replaced by search_tsv / content_tsv GIN indexes.
+DROP INDEX IF EXISTS idx_entities_name_trgm;
+DROP INDEX IF EXISTS idx_observations_content_fts;
+
+-- B-Tree indexes for observation joins, active-row filtering, and entity browsing.
+CREATE INDEX IF NOT EXISTS idx_observations_entity_id
+    ON memory_observations (entity_id);
+CREATE INDEX IF NOT EXISTS idx_observations_entity_active
+    ON memory_observations (entity_id, created_at DESC)
+    WHERE deleted_at IS NULL AND valid_until IS NULL;
+CREATE INDEX IF NOT EXISTS idx_entities_project_type_updated
+    ON memory_entities (project_id, entity_type, updated_at DESC);
+
+-- GIN FTS and trigram indexes for hybrid lexical candidate generation.
+CREATE INDEX IF NOT EXISTS idx_entities_search_tsv
+    ON memory_entities USING GIN (search_tsv);
+CREATE INDEX IF NOT EXISTS idx_observations_content_tsv
+    ON memory_observations USING GIN (content_tsv);
+CREATE INDEX IF NOT EXISTS idx_entities_name_trgm_ops
+    ON memory_entities USING GIN (lower(name) gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_observations_content_trgm_ops
+    ON memory_observations USING GIN (lower(content) gin_trgm_ops);
 
 -- ---- Observation Versioning ----
 -- Append-only audit trail. Populated by repo methods (application-level, in tx).
