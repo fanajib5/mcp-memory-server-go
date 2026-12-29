@@ -205,9 +205,14 @@ func TestSessionBootstrapFullPayload(t *testing.T) {
 		t.Errorf("expected only DecisionRecent in recent decisions, got %+v", res.RecentDecisions)
 	}
 
-	// Verify TopEntities (top 5 by recency / confidence)
+	// Verify TopEntities (top 5 by recency / confidence), excluding internal checkpoints
 	if len(res.TopEntities) == 0 || len(res.TopEntities) > 5 {
 		t.Errorf("expected between 1 and 5 top entities, got %d", len(res.TopEntities))
+	}
+	for _, top := range res.TopEntities {
+		if top.Type == "checkpoint" || top.Type == "checkpoint_trail" {
+			t.Errorf("TopEntities should exclude checkpoint entities, got %+v", top)
+		}
 	}
 
 	// Verify history log: session_start
@@ -230,5 +235,165 @@ func TestSessionBootstrapFullPayload(t *testing.T) {
 	}
 	if !foundSessionStart {
 		t.Errorf("session_start event not found in timeline: %+v", timeline)
+	}
+}
+
+func TestSessionBootstrapOpenTasksAndCheckpointExclusion(t *testing.T) {
+	h := newTestHarness(t)
+	defer h.close()
+	ctx := context.Background()
+
+	project := "boottaskproj"
+	agentLabel := "Claude Code @ kantor"
+	source := "claude-code"
+
+	_, err := h.mem.CreateEntities(ctx, project, []entity.EntityInput{
+		{
+			Name:         "ActiveOpenTask",
+			Type:         "task",
+			Observations: []string{"still pending"},
+		},
+		{
+			Name:         "ActiveDoneTask",
+			Type:         "task",
+			Observations: []string{"finished work", "status: done"},
+		},
+		{
+			Name:         "ActiveDoneTaskCase",
+			Type:         "task",
+			Observations: []string{"finished work uppercase", "Status: DONE"},
+		},
+		{
+			Name:         "ReopenedTask",
+			Type:         "task",
+			Observations: []string{"reopened work", "status: done"},
+		},
+		{
+			Name:         "SupersededDoneTask",
+			Type:         "task",
+			Observations: []string{"needs more work", "status: done"},
+		},
+		{
+			Name:         "UnrelatedConcept",
+			Type:         "concept",
+			Observations: []string{"not a task entity"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateEntities: %v", err)
+	}
+
+	// Soft-delete "status: done" on ReopenedTask -> should become open again.
+	if err := h.mem.DeleteObservationByContent(ctx, project, "ReopenedTask", "status: done"); err != nil {
+		t.Fatalf("DeleteObservationByContent: %v", err)
+	}
+	// Supersede "status: done" on SupersededDoneTask -> should become open again.
+	if _, _, err := h.mem.SupersedeObservation(ctx, project, "SupersededDoneTask", "status: done", "status: in_progress", nil); err != nil {
+		t.Fatalf("SupersedeObservation: %v", err)
+	}
+
+	// Save checkpoints after regular entities so they have the highest IDs and freshest timestamps.
+	if _, err := h.mem.SaveCheckpoint(ctx, entity.SaveCheckpointInput{
+		Project:    project,
+		Focus:      "Checkpoint focus should stay out of TopEntities",
+		Breadcrumb: "Checkpoint breadcrumb",
+		Source:     &source,
+		AgentLabel: &agentLabel,
+	}); err != nil {
+		t.Fatalf("SaveCheckpoint: %v", err)
+	}
+
+	res, err := h.mem.SessionBootstrap(ctx, entity.SessionBootstrapInput{
+		Project:    project,
+		AgentLabel: &agentLabel,
+		Source:     &source,
+	})
+	if err != nil {
+		t.Fatalf("SessionBootstrap: %v", err)
+	}
+
+	// TopEntities must exclude checkpoint and checkpoint_trail even without Focus.
+	if len(res.TopEntities) == 0 {
+		t.Fatalf("expected non-empty TopEntities")
+	}
+	for _, top := range res.TopEntities {
+		if top.Type == "checkpoint" || top.Type == "checkpoint_trail" {
+			t.Errorf("TopEntities must exclude checkpoint entities, got %+v", top)
+		}
+	}
+
+	// OpenTasks must include ActiveOpenTask, ReopenedTask, SupersededDoneTask and exclude done tasks & unrelated entities.
+	gotOpen := make(map[string]entity.Entity, len(res.OpenTasks))
+	for _, task := range res.OpenTasks {
+		gotOpen[task.Name] = task
+	}
+	for _, want := range []string{"ActiveOpenTask", "ReopenedTask", "SupersededDoneTask"} {
+		if _, ok := gotOpen[want]; !ok {
+			t.Errorf("expected %q in OpenTasks, got %+v", want, res.OpenTasks)
+		}
+	}
+	for _, unwant := range []string{"ActiveDoneTask", "ActiveDoneTaskCase", "UnrelatedConcept"} {
+		if _, ok := gotOpen[unwant]; ok {
+			t.Errorf("did not expect %q in OpenTasks, got %+v", unwant, res.OpenTasks)
+		}
+	}
+	for _, obs := range gotOpen["ReopenedTask"].Observations {
+		if obs == "status: done" {
+			t.Errorf("soft-deleted observation should not be returned in OpenTasks")
+		}
+	}
+}
+
+func TestSessionBootstrapRecentDecisionsBatchedActiveOnly(t *testing.T) {
+	h := newTestHarness(t)
+	defer h.close()
+	ctx := context.Background()
+
+	project := "bootdecproj"
+	_, err := h.mem.CreateEntities(ctx, project, []entity.EntityInput{
+		{
+			Name:         "DecisionAlpha",
+			Type:         "decision",
+			Observations: []string{"keep postgres", "obsolete deleted note"},
+		},
+		{
+			Name:         "DecisionBeta",
+			Type:         "decision",
+			Observations: []string{"old limit 5s", "keep pgvector"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateEntities: %v", err)
+	}
+
+	if err := h.mem.DeleteObservationByContent(ctx, project, "DecisionAlpha", "obsolete deleted note"); err != nil {
+		t.Fatalf("DeleteObservationByContent: %v", err)
+	}
+	if _, _, err := h.mem.SupersedeObservation(ctx, project, "DecisionBeta", "old limit 5s", "new limit 15s", nil); err != nil {
+		t.Fatalf("SupersedeObservation: %v", err)
+	}
+
+	decisions, err := h.mem.repo.GetRecentEntitiesByType(ctx, project, "decision", time.Now().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("GetRecentEntitiesByType: %v", err)
+	}
+	if len(decisions) != 2 {
+		t.Fatalf("expected 2 recent decisions, got %d", len(decisions))
+	}
+
+	obsByName := make(map[string][]string, len(decisions))
+	for _, d := range decisions {
+		obsByName[d.Name] = d.Observations
+	}
+	if len(obsByName["DecisionAlpha"]) != 1 || obsByName["DecisionAlpha"][0] != "keep postgres" {
+		t.Errorf("DecisionAlpha expected [keep postgres], got %v", obsByName["DecisionAlpha"])
+	}
+	if len(obsByName["DecisionBeta"]) != 2 {
+		t.Fatalf("DecisionBeta expected 2 active observations, got %v", obsByName["DecisionBeta"])
+	}
+	for _, obs := range obsByName["DecisionBeta"] {
+		if obs == "old limit 5s" {
+			t.Errorf("superseded observation should not be returned by GetRecentEntitiesByType")
+		}
 	}
 }

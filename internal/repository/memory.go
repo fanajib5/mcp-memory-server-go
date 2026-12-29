@@ -92,6 +92,8 @@ type MemoryRepository interface {
 	LogHistory(ctx context.Context, project, entityName, action string, attr entity.Attribution) error
 	GetTopEntities(ctx context.Context, project string, limit int) ([]entity.SearchResult, error)
 	GetRecentEntitiesByType(ctx context.Context, project, entityType string, since time.Time) ([]entity.Entity, error)
+	GetEntitiesByNames(ctx context.Context, project string, names []string) ([]entity.Entity, error)
+	GetOpenTasks(ctx context.Context, project string) ([]entity.Entity, error)
 }
 
 // postgresMemory is the pgx-backed MemoryRepository.

@@ -121,16 +121,15 @@ func (u *MemoryUseCase) SessionBootstrap(ctx context.Context, in entity.SessionB
 		result.Warning = &warn
 	}
 
-	// Read graph for project
-	graph, err := u.repo.ReadGraph(ctx, project)
-	if err != nil {
-		return nil, fmt.Errorf("read graph: %w", err)
-	}
-
 	activeName := project + ":checkpoint:active"
 	trailName := project + ":checkpoint:trail"
 
-	for _, ent := range graph.Entities {
+	checkpointEntities, err := u.repo.GetEntitiesByNames(ctx, project, []string{activeName, trailName})
+	if err != nil {
+		return nil, fmt.Errorf("get checkpoint entities: %w", err)
+	}
+
+	for _, ent := range checkpointEntities {
 		switch ent.Name {
 		case activeName:
 			cp := &entity.Checkpoint{}
@@ -160,25 +159,19 @@ func (u *MemoryUseCase) SessionBootstrap(ctx context.Context, in entity.SessionB
 			}
 			result.BreadcrumbTrail = trail
 		}
+	}
 
-		// Open tasks: entity_type='task' and observations do not contain 'status: done'
-		if ent.EntityType == "task" {
-			isDone := false
-			for _, obs := range ent.Observations {
-				if strings.Contains(strings.ToLower(obs), "status: done") {
-					isDone = true
-					break
-				}
-			}
-			if !isDone {
-				result.OpenTasks = append(result.OpenTasks, ent)
-			}
-		}
+	openTasks, err := u.repo.GetOpenTasks(ctx, project)
+	if err != nil {
+		return nil, fmt.Errorf("get open tasks: %w", err)
+	}
+	if openTasks != nil {
+		result.OpenTasks = openTasks
 	}
 
 	// Recent decisions: entities of type 'decision' updated in the last 14 days
 	decisionsCutoff := time.Now().Add(-14 * 24 * time.Hour)
-	if recentDecisions, err := u.repo.GetRecentEntitiesByType(ctx, project, "decision", decisionsCutoff); err == nil {
+	if recentDecisions, err := u.repo.GetRecentEntitiesByType(ctx, project, "decision", decisionsCutoff); err == nil && recentDecisions != nil {
 		result.RecentDecisions = recentDecisions
 	}
 
@@ -191,7 +184,7 @@ func (u *MemoryUseCase) SessionBootstrap(ctx context.Context, in entity.SessionB
 	}
 	if len(result.TopEntities) == 0 {
 		topResults, err := u.repo.GetTopEntities(ctx, project, 5)
-		if err == nil {
+		if err == nil && topResults != nil {
 			result.TopEntities = topResults
 		}
 	}
