@@ -45,15 +45,18 @@ type Entity struct {
 
 // Observation represents a stored observation fact with metadata attribution.
 type Observation struct {
-	ID         int      `json:"id"`
-	EntityID   int      `json:"entityId"`
-	Content    string   `json:"content"`
-	Confidence *float64 `json:"confidence,omitempty"`
-	Source     *string  `json:"source,omitempty"`
-	SessionID  *string  `json:"sessionId,omitempty"`
-	AgentLabel *string  `json:"agentLabel,omitempty"`
-	CreatedAt  string   `json:"createdAt"`
-	DeletedAt  *string  `json:"deletedAt,omitempty"`
+	ID           int      `json:"id"`
+	EntityID     int      `json:"entityId"`
+	Content      string   `json:"content"`
+	Confidence   *float64 `json:"confidence,omitempty"`
+	Source       *string  `json:"source,omitempty"`
+	SessionID    *string  `json:"sessionId,omitempty"`
+	AgentLabel   *string  `json:"agentLabel,omitempty"`
+	CreatedAt    string   `json:"createdAt"`
+	DeletedAt    *string  `json:"deletedAt,omitempty"`
+	ValidFrom    string   `json:"validFrom,omitempty"`
+	ValidUntil   *string  `json:"validUntil,omitempty"`
+	SupersededBy *int     `json:"supersededBy,omitempty"`
 }
 
 // ---- Versioning ----

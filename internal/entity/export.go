@@ -5,6 +5,37 @@
 
 package entity
 
+// SearchOptions configures entity search filtering, temporal history, and
+// 1-hop graph expansion.
+type SearchOptions struct {
+	Project            string
+	Query              string
+	Limit              int
+	EntityTypes        []string
+	TagsAny            []string
+	IncludeHistorical  bool
+	IncludeCheckpoints bool
+	ExpandHops         int
+	MinSimilarity      float64
+}
+
+// RelatedEntity represents a 1-hop graph neighbor returned alongside a search hit.
+type RelatedEntity struct {
+	Name         string   `json:"name"`
+	Type         string   `json:"type"`
+	Relation     string   `json:"relation"`
+	Observations []string `json:"observations,omitempty"`
+}
+
+// HistoricalObservation represents a superseded observation surfaced when
+// IncludeHistorical is enabled.
+type HistoricalObservation struct {
+	Content      string `json:"content"`
+	ValidFrom    string `json:"validFrom"`
+	ValidUntil   string `json:"validUntil"`
+	SupersededBy *int   `json:"supersededBy,omitempty"`
+}
+
 // SearchResult is one entity matched by a search, with its observations and
 // relations formatted as "A --R--> B" strings.
 // Project is the namespace the entity lives in — always populated, so results
@@ -12,13 +43,15 @@ package entity
 // Confidence is the entity-level average of observation confidences (nil if all neutral).
 // Score is the combined re-rank score (text relevance × confidence × recency) for debugging.
 type SearchResult struct {
-	Name         string   `json:"name"`
-	Type         string   `json:"type"`
-	Project      string   `json:"project"`
-	Observations []string `json:"observations"`
-	Relations    []string `json:"relations"`
-	Confidence   *float64 `json:"confidence,omitempty"`
-	Score        *float64 `json:"score,omitempty"`
+	Name                   string                  `json:"name"`
+	Type                   string                  `json:"type"`
+	Project                string                  `json:"project"`
+	Observations           []string                `json:"observations"`
+	Relations              []string                `json:"relations"`
+	Confidence             *float64                `json:"confidence,omitempty"`
+	Score                  *float64                `json:"score,omitempty"`
+	RelatedEntities        []RelatedEntity         `json:"relatedEntities,omitempty"`
+	HistoricalObservations []HistoricalObservation `json:"historicalObservations,omitempty"`
 }
 
 // FullGraph is the whole graph for a project (or all projects), with relations

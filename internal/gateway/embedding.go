@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -32,6 +33,28 @@ type Embedder interface {
 // EmbeddingDim is the vector dimensionality produced by the default model
 // (bge-m3). Schema vector(N) must match this.
 const EmbeddingDim = 1024
+
+// CurrentEmbeddingVersion tracks the contextualized embedding format version.
+// Version 2 formats observations as "[entityType] entityName: content".
+const CurrentEmbeddingVersion int16 = 2
+
+// FormatObservationForEmbedding formats an observation with its owning entity's
+// type and name so embeddings capture entity context. Empty entityType falls
+// back to "concept"; surrounding whitespace is trimmed.
+func FormatObservationForEmbedding(entityType, entityName, content string) string {
+	entityType = strings.TrimSpace(entityType)
+	if entityType == "" {
+		entityType = "concept"
+	}
+	return fmt.Sprintf("[%s] %s: %s", entityType, strings.TrimSpace(entityName), strings.TrimSpace(content))
+}
+
+// IsInternalCheckpointType reports whether entityType belongs to internal
+// session checkpoint storage excluded from embedding and default search.
+func IsInternalCheckpointType(entityType string) bool {
+	t := strings.ToLower(strings.TrimSpace(entityType))
+	return t == "checkpoint" || t == "checkpoint_trail"
+}
 
 // ollamaRequest is the JSON body for POST /api/embed.
 type ollamaRequest struct {

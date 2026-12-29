@@ -56,3 +56,21 @@ func TestDefaultProject(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeObservationContent(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"  uses   pg\n\t17  ", "uses pg 17"},
+		{"Uses PG", "Uses PG"},
+		{"uses pg", "uses pg"},
+		{"   \t\n  ", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := NormalizeObservationContent(c.in); got != c.want {
+			t.Errorf("NormalizeObservationContent(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	if NormalizeObservationContent("Uses PG") == NormalizeObservationContent("uses pg") {
+		t.Errorf("expected NormalizeObservationContent to preserve case")
+	}
+}

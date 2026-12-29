@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"strings"
 
+	"mcp-memory-server/internal/config"
 	"mcp-memory-server/internal/gateway"
 )
 
 func entityTypeList() string {
-	types := []string{"project", "person", "decision", "tool", "concept", "place"}
-	return strings.Join(types, ", ")
+	return strings.Join(config.EntityTypes(), ", ")
 }
 
 var systemPromptTmpl = `You are an AI assistant managing a knowledge graph memory system. You can help users create, read, update, and delete memories (entities, observations, and relations).

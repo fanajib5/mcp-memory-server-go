@@ -45,3 +45,9 @@ func normalizeRelationType(s string) string {
 	}
 	return strings.Trim(b.String(), "_")
 }
+
+// NormalizeObservationContent trims outer whitespace and collapses internal
+// whitespace runs to a single space while preserving case.
+func NormalizeObservationContent(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

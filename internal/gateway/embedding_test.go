@@ -71,3 +71,47 @@ func TestNoopEmbedder(t *testing.T) {
 		t.Fatalf("noop should return nil, got %v", vecs)
 	}
 }
+
+func TestFormatObservationForEmbedding(t *testing.T) {
+	if CurrentEmbeddingVersion != 2 {
+		t.Fatalf("CurrentEmbeddingVersion = %d, want 2", CurrentEmbeddingVersion)
+	}
+
+	cases := []struct {
+		entityType string
+		entityName string
+		content    string
+		want       string
+	}{
+		{"project", "MIS-APAR", "port 5433", "[project] MIS-APAR: port 5433"},
+		{"", "MIS-APAR", "port 5433", "[concept] MIS-APAR: port 5433"},
+		{"   ", "  MIS-APAR  ", "  port 5433 \n", "[concept] MIS-APAR: port 5433"},
+		{"  tool ", "  pgvector  ", "  HNSW index  ", "[tool] pgvector: HNSW index"},
+	}
+	for _, tc := range cases {
+		if got := FormatObservationForEmbedding(tc.entityType, tc.entityName, tc.content); got != tc.want {
+			t.Errorf("FormatObservationForEmbedding(%q, %q, %q) = %q, want %q",
+				tc.entityType, tc.entityName, tc.content, got, tc.want)
+		}
+	}
+}
+
+func TestIsInternalCheckpointType(t *testing.T) {
+	cases := []struct {
+		in   string
+		want bool
+	}{
+		{"checkpoint", true},
+		{"checkpoint_trail", true},
+		{" CHECKPOINT ", true},
+		{" Checkpoint_Trail ", true},
+		{"task", false},
+		{"project", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsInternalCheckpointType(tc.in); got != tc.want {
+			t.Errorf("IsInternalCheckpointType(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

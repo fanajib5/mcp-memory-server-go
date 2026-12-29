@@ -18,24 +18,26 @@ import (
 // Fields are resolved once at startup (with the same fallback rules the previous
 // monolith applied) so the rest of the app depends on a single validated value.
 type Config struct {
-	DatabaseURL        string
-	Port               string
-	APIToken           string // MEMORY_API_TOKEN
-	OAuthClientID      string
-	OAuthClientSecret  string
-	JWTSecret          string
-	AccessTokenTTL     time.Duration // OAUTH_ACCESS_TOKEN_TTL (seconds), default 24h
-	RefreshTokenTTL    time.Duration // OAUTH_REFRESH_TOKEN_TTL (seconds), default 30d
-	UIPassword         string
-	CookieInsecure     bool
-	PublicURL          string
-	CORSAllowedOrigins string
-	OllamaURL          string // OLLAMA_URL, empty = semantic search off
-	OllamaEmbedModel   string // OLLAMA_EMBED_MODEL
-	BackupCron         string // BACKUP_CRON, empty = auto-backup disabled
-	BackupDir          string // BACKUP_DIR
-	BackupRetention    int    // BACKUP_RETENTION (file count)
-	BackupOnStart      bool   // BACKUP_ON_START
+	DatabaseURL           string
+	Port                  string
+	APIToken              string // MEMORY_API_TOKEN
+	OAuthClientID         string
+	OAuthClientSecret     string
+	JWTSecret             string
+	AccessTokenTTL        time.Duration // OAUTH_ACCESS_TOKEN_TTL (seconds), default 24h
+	RefreshTokenTTL       time.Duration // OAUTH_REFRESH_TOKEN_TTL (seconds), default 30d
+	UIPassword            string
+	CookieInsecure        bool
+	PublicURL             string
+	CORSAllowedOrigins    string
+	OllamaURL             string        // OLLAMA_URL, empty = semantic search off
+	OllamaEmbedModel      string        // OLLAMA_EMBED_MODEL
+	SemanticMinSimilarity float64       // SEMANTIC_MIN_SIMILARITY, default 0.42, valid (0, 1]
+	EmbedTimeout          time.Duration // EMBED_TIMEOUT_SECONDS, default 15s, valid >= 1
+	BackupCron            string        // BACKUP_CRON, empty = auto-backup disabled
+	BackupDir             string        // BACKUP_DIR
+	BackupRetention       int           // BACKUP_RETENTION (file count)
+	BackupOnStart         bool          // BACKUP_ON_START
 
 	KiloGatewayAPIKey  string // KILO_GATEWAY_API_KEY, empty = LLM chat disabled
 	KiloGatewayBaseURL string // KILO_GATEWAY_BASE_URL, default https://gateway.kilo.ai
@@ -148,34 +150,65 @@ func Load() *Config {
 	}
 
 	return &Config{
-		DatabaseURL:        dbURL,
-		Port:               port,
-		APIToken:           token,
-		OAuthClientID:      oauthClientID,
-		OAuthClientSecret:  oauthClientSecret,
-		JWTSecret:          jwtSecret,
-		AccessTokenTTL:     accessTTL,
-		RefreshTokenTTL:    refreshTTL,
-		UIPassword:         uiPassword,
-		CookieInsecure:     os.Getenv("UI_COOKIE_INSECURE") == "true",
-		PublicURL:          publicURL,
-		CORSAllowedOrigins: os.Getenv("CORS_ALLOWED_ORIGINS"),
-		OllamaURL:          ollamaURL,
-		OllamaEmbedModel:   ollamaModel,
-		BackupCron:         backupCron,
-		BackupDir:          backupDir,
-		BackupRetention:    backupRetention,
-		BackupOnStart:      os.Getenv("BACKUP_ON_START") == "true",
-		KiloGatewayAPIKey:  kiloKey,
-		KiloGatewayBaseURL: kiloBase,
-		KiloGatewayModel:   kiloModel,
+		DatabaseURL:           dbURL,
+		Port:                  port,
+		APIToken:              token,
+		OAuthClientID:         oauthClientID,
+		OAuthClientSecret:     oauthClientSecret,
+		JWTSecret:             jwtSecret,
+		AccessTokenTTL:        accessTTL,
+		RefreshTokenTTL:       refreshTTL,
+		UIPassword:            uiPassword,
+		CookieInsecure:        os.Getenv("UI_COOKIE_INSECURE") == "true",
+		PublicURL:             publicURL,
+		CORSAllowedOrigins:    os.Getenv("CORS_ALLOWED_ORIGINS"),
+		OllamaURL:             ollamaURL,
+		OllamaEmbedModel:      ollamaModel,
+		SemanticMinSimilarity: parseSemanticMinSimilarity(os.Getenv("SEMANTIC_MIN_SIMILARITY")),
+		EmbedTimeout:          parseEmbedTimeout(os.Getenv("EMBED_TIMEOUT_SECONDS")),
+		BackupCron:            backupCron,
+		BackupDir:             backupDir,
+		BackupRetention:       backupRetention,
+		BackupOnStart:         os.Getenv("BACKUP_ON_START") == "true",
+		KiloGatewayAPIKey:     kiloKey,
+		KiloGatewayBaseURL:    kiloBase,
+		KiloGatewayModel:      kiloModel,
 	}
+}
+
+const (
+	defaultSemanticMinSimilarity = 0.42
+	defaultEmbedTimeout          = 15 * time.Second
+)
+
+func parseSemanticMinSimilarity(raw string) float64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultSemanticMinSimilarity
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 || v > 1 {
+		return defaultSemanticMinSimilarity
+	}
+	return v
+}
+
+func parseEmbedTimeout(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultEmbedTimeout
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return defaultEmbedTimeout
+	}
+	return time.Duration(n) * time.Second
 }
 
 // EntityTypes is the canonical list of registered entity types (mirrors the
 // schema.sql seed + the UI selector).
 func EntityTypes() []string {
-	return []string{"project", "person", "decision", "tool", "concept", "place"}
+	return []string{"project", "person", "decision", "tool", "concept", "place", "task"}
 }
 
 // Describe returns a one-line summary useful for startup logging / debugging.
